@@ -2,12 +2,14 @@
 // docs/design/domain-model.md §6.4：模块是"结构认知"，独立于 ADR 日志维护；
 // ADR 通过 module_ids 标注涉及范围，但模块定义只在 system_modules 表。
 
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { zValidator } from '@hono/zod-validator';
 import { z } from 'zod';
-import { SystemModuleRepository } from '@x-cartographer/db';
+import { SystemModuleRepository, workspaceOfProduct } from '@x-cartographer/db';
+import { WORKSPACE_ERROR_CODES } from '@x-cartographer/shared';
 import { recordConstraintWrite } from '../lib/constraint-ledger';
 import { findCycleThrough } from '../lib/graph';
+import { requireWorkspace, scopeOf, workspaceError, type ScopeEnv } from '../middleware/workspace-scope';
 
 /**
  * 模块 id 是人类可读稳定 slug（§3.6）：小写字母/数字/连字符，
@@ -82,16 +84,28 @@ async function validateModuleDependencies(productId: string, id: string, depends
 
 const moduleRepo = new SystemModuleRepository();
 
-export const systemModulesRoutes = new Hono()
+/**
+ * 模块作用域前置校验：模块身份是 `(product_id, slug)` 复合键，
+ * 因此**必须**由产品键校验父作用域——仅凭 slug 无从判断归属。
+ * 跨空间/未归属一律 403（写）或空/null（读，由各处理器处理）。
+ */
+async function productInScope(c: Context<ScopeEnv>, productId: string): Promise<boolean> {
+  return (await workspaceOfProduct(productId)) === scopeOf(c);
+}
+
+export const systemModulesRoutes = new Hono<ScopeEnv>()
+  .use('*', requireWorkspace())
   // GET /api/system-modules?productId=
   .get('/', zValidator('query', productQuerySchema), async (c) => {
     const { productId } = c.req.valid('query');
+    if (!(await productInScope(c, productId))) return c.json([]);
     const modules = await moduleRepo.findByProductId(productId);
     return c.json(modules.map((m) => ({ ...m })));
   })
   // GET /api/system-modules/:id?productId= —— 模块身份是 (产品, slug)，单凭 slug 无法定位
   .get('/:id', zValidator('query', productQuerySchema), async (c) => {
     const { productId } = c.req.valid('query');
+    if (!(await productInScope(c, productId))) return c.json(null);
     const mod = await moduleRepo.findById(productId, c.req.param('id'));
     if (!mod) return c.json({ error: 'module not found' }, 404);
     return c.json(mod);
@@ -100,6 +114,9 @@ export const systemModulesRoutes = new Hono()
   .put('/:id', zValidator('json', upsertSystemModuleSchema), async (c) => {
     const input = c.req.valid('json');
     const id = c.req.param('id');
+    if (!(await productInScope(c, input.product_id))) {
+      return workspaceError(c, WORKSPACE_ERROR_CODES.MISMATCH, '目标产品不在当前工作空间', 403);
+    }
     if (input.id !== id) {
       return c.json({ error: 'body.id 与路径 id 不一致' }, 400);
     }
@@ -115,6 +132,8 @@ export const systemModulesRoutes = new Hono()
       await recordConstraintWrite({
         entityType: 'system_module',
         entityId: id,
+        // 模块是复合键：必须带产品键，否则证据无法解析 scope（fail-closed 不可见）
+        ownerProductId: input.product_id,
         action: `新增模块「${input.name}」（产品 ${input.product_id}）`,
         provenance: input.provenance,
       });
@@ -130,6 +149,9 @@ export const systemModulesRoutes = new Hono()
       const { productId } = c.req.valid('query');
       const input = c.req.valid('json');
       const id = c.req.param('id');
+      if (!(await productInScope(c, productId))) {
+        return workspaceError(c, WORKSPACE_ERROR_CODES.MISMATCH, '目标产品不在当前工作空间', 403);
+      }
       const existing = await moduleRepo.findById(productId, id);
       if (!existing) return c.json({ error: 'module not found' }, 404);
 
@@ -148,12 +170,16 @@ export const systemModulesRoutes = new Hono()
   .delete('/:id', zValidator('query', productQuerySchema), async (c) => {
     const { productId } = c.req.valid('query');
     const id = c.req.param('id');
+    if (!(await productInScope(c, productId))) {
+      return workspaceError(c, WORKSPACE_ERROR_CODES.MISMATCH, '目标产品不在当前工作空间', 403);
+    }
     const existing = await moduleRepo.findById(productId, id);
     await moduleRepo.delete(productId, id);
     // 删模块 = 移除一条结构认知（高影响）；既有引用按 §6.4.2 不清理，悬空靠扫描报告
     await recordConstraintWrite({
       entityType: 'system_module',
       entityId: id,
+      ownerProductId: productId,
       action: `删除模块「${existing?.name ?? id}」（产品 ${productId}）`,
     });
     return c.json({ success: true });

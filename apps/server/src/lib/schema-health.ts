@@ -31,6 +31,13 @@ const REQUIRED_TABLES = [
   "adr_records",
   "adr_review_events",
   "system_modules",
+  "product_relationships",
+  "product_relationship_events",
+  "product_relationship_requests",
+  // 0013：工作空间 / 产品族 / 证据 scope 投影（技术索引，非领域实体）
+  "workspaces",
+  "product_families",
+  "evidence_scope_index",
 ] as const;
 
 /**
@@ -38,6 +45,13 @@ const REQUIRED_TABLES = [
  * 所以必须在探活阶段就暴露。
  */
 const REQUIRED_COLUMNS: Array<{ table: string; column: string; since: string }> = [
+  // 0013：产品是 scope 根；证据归属走独立投影表（证据表本身零改动）
+  { table: "products", column: "workspace_id", since: "0013" },
+  { table: "products", column: "family_id", since: "0013" },
+  { table: "product_families", column: "workspace_id", since: "0013" },
+  { table: "workspaces", column: "status", since: "0013" },
+  { table: "evidence_scope_index", column: "ledger_kind", since: "0013" },
+  { table: "evidence_scope_index", column: "workspace_id", since: "0013" },
   ...["claim_agent_id", "claim_session_id", "claimed_at"].map((column) => ({
     table: "dev_tasks",
     column,
@@ -64,6 +78,17 @@ const REQUIRED_COLUMNS: Array<{ table: string; column: string; since: string }> 
   // 0008 工作项第二锚定路径
   { table: "dev_tasks", column: "product_id", since: "0008" },
   { table: "dev_tasks", column: "module_id", since: "0008" },
+  // 0012 产品关系（能力供需关系 + 专用事件/幂等存储）
+  { table: "product_relationships", column: "consumer_product_id", since: "0012" },
+  { table: "product_relationships", column: "provider_product_id", since: "0012" },
+  { table: "product_relationships", column: "kind", since: "0012" },
+  { table: "product_relationships", column: "basis", since: "0012" },
+  { table: "product_relationships", column: "revision", since: "0012" },
+  { table: "product_relationship_events", column: "previous", since: "0012" },
+  { table: "product_relationship_events", column: "current", since: "0012" },
+  { table: "product_relationship_events", column: "revision", since: "0012" },
+  { table: "product_relationship_requests", column: "fingerprint", since: "0012" },
+  { table: "product_relationship_requests", column: "response", since: "0012" },
 ];
 
 /**
@@ -87,6 +112,20 @@ export interface SchemaHealth {
   missingColumns: string[];
   /** 主键形态不符的约束（`table(pk 期望)`，附引入版本） */
   wrongPrimaryKeys: string[];
+  /**
+   * 数据就绪层的缺陷（表列都在，但数据不可用）。
+   *
+   * 这一层是 0013 之后新增的：`products.workspace_id` 列存在**不代表**有值。
+   * 旧库升级后该列为 NULL，而所有 scope 查询都按 `workspace_id = <scope>` 过滤，
+   * 结果是 API 200、返回空数组——「部署成功但产品全消失」，比 500 更难发现。
+   * 因此 readiness 必须同时满足：至少一个 active 空间 + 零未归属产品。
+   */
+  dataIssues: string[];
+  /** 诊断用的计数快照（readiness 响应里直接可见，避免再查一次库） */
+  data: {
+    activeWorkspaces: number;
+    unassignedProducts: number;
+  };
   /** 探测失败时的错误摘要（连接不可用等） */
   error?: string;
 }
@@ -144,13 +183,50 @@ export async function checkSchemaHealth(): Promise<SchemaHealth> {
       return actual.length !== columns.length || !columns.every((c) => actual.includes(c));
     }).map(({ table, columns, since }) => `${table}(${columns.join(", ")}) (since ${since})`);
 
+    // 5) 数据就绪：表列齐全也要确认「数据真的可被 scope 查询看到」。
+    //    仅当 0013 的表列都在时才检查（否则上面已经报了，再查会二次失败）。
+    const dataIssues: string[] = [];
+    const data = { activeWorkspaces: 0, unassignedProducts: 0 };
+    if (
+      missingTables.length === 0 &&
+      missingColumns.length === 0 &&
+      wrongPrimaryKeys.length === 0
+    ) {
+      const rows = rowsOf(
+        await db.execute(
+          sql.raw(`SELECT
+            (SELECT count(*)::int FROM workspaces WHERE status = 'active') AS active_workspaces,
+            (SELECT count(*)::int FROM products WHERE workspace_id IS NULL) AS unassigned_products`),
+        ),
+      )[0];
+      data.activeWorkspaces = Number(rows?.active_workspaces ?? 0);
+      data.unassignedProducts = Number(rows?.unassigned_products ?? 0);
+
+      if (data.activeWorkspaces < 1) {
+        dataIssues.push(
+          'no active workspace: 至少需要一个 active 空间才能承载业务写入（entrypoint 应已建 WS-000）',
+        );
+      }
+      if (data.unassignedProducts > 0) {
+        dataIssues.push(
+          `unassigned products: ${data.unassignedProducts} 个产品的 workspace_id 为 NULL，` +
+            '会被所有 scope 查询过滤掉（需执行 migrate-workspaces.ts）',
+        );
+      }
+    }
+
     return {
       ok:
-        missingTables.length === 0 && missingColumns.length === 0 && wrongPrimaryKeys.length === 0,
+        missingTables.length === 0 &&
+        missingColumns.length === 0 &&
+        wrongPrimaryKeys.length === 0 &&
+        dataIssues.length === 0,
       reachable: true,
       missingTables,
       missingColumns,
       wrongPrimaryKeys,
+      dataIssues,
+      data,
     };
   } catch (err) {
     return {
@@ -159,6 +235,8 @@ export async function checkSchemaHealth(): Promise<SchemaHealth> {
       missingTables: [],
       missingColumns: [],
       wrongPrimaryKeys: [],
+      dataIssues: [],
+      data: { activeWorkspaces: 0, unassignedProducts: 0 },
       error: err instanceof Error ? err.message.slice(0, 200) : String(err).slice(0, 200),
     };
   }

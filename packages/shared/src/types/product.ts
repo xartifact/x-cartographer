@@ -35,6 +35,21 @@ export interface Product {
 
   /** 产品设置 */
   settings: ProductSettings;
+
+  /**
+   * 内容 scope 归属（工作空间）。产品是既有子树里唯一的 scope 根，
+   * 其余实体（活动/步骤/故事/任务/版本/ADR/模块）经真实父链继承。
+   *
+   * 迁移前的存量行可能为 null；运行期每条读路径都按 scope 过滤，
+   * 因此 null 不会出现在任何空间的响应里。
+   */
+  workspace_id?: string | null;
+
+  /** 主产品族（0 或 1 个）；null / 缺省 = 未归族（合法状态） */
+  family_id?: string | null;
+
+  /** 族名（只读展开，来自 `product_families.name`；未归族或族已删为 null） */
+  family_name?: string | null;
 }
 
 /**
@@ -66,6 +81,49 @@ export interface ProductMetadata {
 
   /** 总估算工时 */
   total_estimation?: number;
+
+  /**
+   * 产品资料（可选，结构化）。
+   *
+   * 只承载「人工补充的命名资料」这三项：英文展示名、中文展示名、命名思路。
+   * 刻意不包含「本质」——本质复用 `Product.description`（人工维护的产品定位），
+   * 避免第二个事实源；也不包含技术栈（权威来源是 ADR current）。
+   *
+   * 缺失 = 未填写，不做任何自动推导；`Product.name` 仍是唯一展示名与引用身份。
+   */
+  profile?: ProductProfile;
+}
+
+/**
+ * 产品资料（`metadata.profile`）。
+ *
+ * 全部字段可选：区分「未填写」与「填写为空」由写入端负责（显式空串表示清空）。
+ */
+export interface ProductProfile {
+  /** 英文展示名（不得用含中文的 `name` 冒充） */
+  english_name?: string;
+  /** 中文展示名 */
+  chinese_name?: string;
+  /** 命名思路：为什么叫这个名字 */
+  naming_rationale?: string;
+}
+
+/**
+ * 产品目录视图的一行（GET /api/products/profile-directory）。
+ *
+ * 五列语义固定：英文名、中文名、命名思路、本质（`description`）、技术栈。
+ * `tech_stack` 是**只读聚合**，来自该产品 ADR 生效折叠的当前技术栈；
+ * 绝不回读已弃用的 `metadata.tech_stack`。
+ */
+export interface ProductProfileDirectoryEntry {
+  id: string;
+  /** 现有展示名（保留原有身份与引用语义） */
+  name: string;
+  /** 本质列来源；空串表示未填写 */
+  description: string;
+  profile: ProductProfile;
+  /** 生效技术栈（ADR current）；空数组表示未登记 */
+  tech_stack: string[];
 }
 
 /**
@@ -105,6 +163,12 @@ export interface CreateProductDTO {
   tech_stack?: string[];
   workspace_dir?: string;
   provenance?: Provenance;
+  /** 可选产品资料（英文名 / 中文名 / 命名思路） */
+  profile?: ProductProfile;
+  /** 内容 scope：必须与本请求 header 的 workspace 一致 */
+  workspace_id?: string;
+  /** 主产品族：必须属同一空间且 active（未归族则不传） */
+  family_id?: string | null;
 }
 
 /**
@@ -116,4 +180,11 @@ export interface UpdateProductDTO {
   settings?: Partial<ProductSettings>;
   metadata?: Partial<ProductMetadata>;
   user_activities?: UserActivity[];
+  /**
+   * 主产品族；`null` = 显式移出族（合法）。
+   *
+   * **不含 workspace 变更**：换空间只能走迁移预检/提交，
+   * 否则会绕过闭包校验，把跨空间引用留在原地。
+   */
+  family_id?: string | null;
 }

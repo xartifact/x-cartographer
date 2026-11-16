@@ -79,6 +79,11 @@ export interface CreateDevTaskDTO {
   /** 模块锚定：工程治理类工作的主锚 */
   module_id?: string;
   tags?: string[];
+  /**
+   * 请求声明的空间 scope（来自 X-Workspace-Id）。
+   * 仓储在闭包锁内用它重验依赖与本任务归属——等锁前的路由校验可能已陈旧。
+   */
+  workspace_id?: string;
 }
 
 /**
@@ -99,6 +104,8 @@ export interface UpdateDevTaskDTO {
   product_id?: string;
   /** 模块锚定（工程治理类的主锚） */
   module_id?: string;
+  /** 请求声明的空间 scope（闭包锁内重验依赖归属用） */
+  workspace_id?: string;
 }
 
 /** Caller-declared execution identity, not an authenticated user or heartbeat. */

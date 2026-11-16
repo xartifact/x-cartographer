@@ -3,6 +3,7 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { api } from '@/lib/api/client';
 import { toApiError } from '@/lib/api/error';
+import { scopedKey, useQueryScope } from '@/lib/api/query-keys';
 import type { CreateMilestoneDTO, Milestone, UpdateMilestoneDTO } from '@x-cartographer/shared';
 
 /**
@@ -13,15 +14,16 @@ import type { CreateMilestoneDTO, Milestone, UpdateMilestoneDTO } from '@x-carto
 // ─── Query Hooks ───────────────────────────────────────────────
 
 export function useMilestonesByProduct(productId: string) {
+  const scope = useQueryScope();
   return useQuery({
-    queryKey: ['milestones', productId],
+    queryKey: scopedKey(scope, 'milestones', productId),
     queryFn: async (): Promise<Milestone[]> => {
       const res = await api.api.milestones.$get({ query: { productId } });
       const data = await res.json();
       if (Array.isArray(data)) return data as Milestone[];
       return [];
     },
-    enabled: !!productId,
+    enabled: Boolean(scope.workspaceId) && (!!productId),
   });
 }
 
@@ -70,7 +72,7 @@ export function useDeleteMilestone() {
     },
     onSuccess: (_data, variables) => {
       queryClient.invalidateQueries({ queryKey: ['milestones', variables.productId] });
-      queryClient.invalidateQueries({ queryKey: ['products'] });
+      queryClient.invalidateQueries({ queryKey: ["w"] });
     },
   });
 }

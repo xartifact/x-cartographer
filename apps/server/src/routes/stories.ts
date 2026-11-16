@@ -5,12 +5,20 @@
 import { Hono } from 'hono';
 import { zValidator } from '@hono/zod-validator';
 import { z } from 'zod';
-import { StoryRepository, StatusChangeRepository, generateShortId, createLogger } from '@x-cartographer/db';
-import { Priority } from '@x-cartographer/shared';
+import {
+  StoryRepository,
+  StatusChangeRepository,
+  generateShortId,
+  createLogger,
+  productIdOfStory,
+  workspaceOfProduct,
+} from '@x-cartographer/db';
+import { Priority, WORKSPACE_ERROR_CODES } from '@x-cartographer/shared';
 import { findDanglingModuleRefs, productIdOfActivity } from '../lib/module-refs';
 import { assessConstraintImpact } from '../lib/constraint-impact';
 import { recordConstraintWrite } from '../lib/constraint-ledger';
 import { validateStoryRefs } from '../lib/story-refs';
+import { requireWorkspace, scopeOf, workspaceError, type ScopeEnv } from '../middleware/workspace-scope';
 
 const createStorySchema = z.object({
   activityId: z.string(),
@@ -100,21 +108,34 @@ function toJson(s: {
   };
 }
 
-export const storiesRoutes = new Hono()
-  // GET /api/stories?activityId=
+export const storiesRoutes = new Hono<ScopeEnv>()
+  .use('*', requireWorkspace())
+  // GET /api/stories?activityId= —— 父活动必须先落本 scope
   .get('/', async (c) => {
+    const workspaceId = scopeOf(c);
     const activityId = c.req.query('activityId');
     if (!activityId) return c.json({ error: 'activityId required' }, 400);
+    const ownerProduct = await productIdOfActivity(activityId);
+    if (!ownerProduct || (await workspaceOfProduct(ownerProduct)) !== workspaceId) return c.json([]);
     return c.json((await storyRepo.findByActivityId(activityId)).map(toJson));
   })
-  // GET /api/stories/:id
+  // GET /api/stories/:id —— 跨空间 200 + null
   .get('/:id', async (c) => {
-    const story = await storyRepo.findById(c.req.param('id'));
+    const workspaceId = scopeOf(c);
+    const storyId = c.req.param('id');
+    const ownerProduct = await productIdOfStory(storyId);
+    if (!ownerProduct || (await workspaceOfProduct(ownerProduct)) !== workspaceId) return c.json(null);
+    const story = await storyRepo.findById(storyId);
     return c.json(story ? toJson(story) : null);
   })
   // POST /api/stories
   .post('/', zValidator('json', createStorySchema), async (c) => {
+    const workspaceId = scopeOf(c);
     const input = c.req.valid('json');
+    const ownerProduct = await productIdOfActivity(input.activityId);
+    if (!ownerProduct || (await workspaceOfProduct(ownerProduct)) !== workspaceId) {
+      return workspaceError(c, WORKSPACE_ERROR_CODES.MISMATCH, '目标活动不在当前工作空间', 403);
+    }
     // 跨域引用校验（§5 + 产品作用域）：create 也能挂步骤/版本，同样须同活动/同产品
     const violation = await validateStoryRefs(null, {
       activityId: input.activityId,
@@ -148,7 +169,20 @@ export const storiesRoutes = new Hono()
   })
   // PATCH /api/stories/:id
   .patch('/:id', zValidator('json', updateStorySchema), async (c) => {
+    const workspaceId = scopeOf(c);
+    const storyId = c.req.param('id');
     const input = c.req.valid('json');
+    const currentOwner = await productIdOfStory(storyId);
+    if (currentOwner && (await workspaceOfProduct(currentOwner)) !== workspaceId) {
+      return workspaceError(c, WORKSPACE_ERROR_CODES.MISMATCH, '目标故事不在当前工作空间', 403);
+    }
+    // 换列时新活动也必须属本空间（否则会把故事搬到别的空间）
+    if (input.activityId !== undefined) {
+      const nextOwner = await productIdOfActivity(input.activityId);
+      if (!nextOwner || (await workspaceOfProduct(nextOwner)) !== workspaceId) {
+        return workspaceError(c, WORKSPACE_ERROR_CODES.MISMATCH, '目标活动不在当前工作空间', 403);
+      }
+    }
     const dto: Record<string, unknown> = {};
     if (input.title !== undefined) dto.title = input.title;
     if (input.description !== undefined) dto.description = input.description;
@@ -198,7 +232,12 @@ export const storiesRoutes = new Hono()
   })
   // DELETE /api/stories/:id
   .delete('/:id', async (c) => {
+    const workspaceId = scopeOf(c);
     const id = c.req.param('id');
+    const ownerProduct = await productIdOfStory(id);
+    if (ownerProduct && (await workspaceOfProduct(ownerProduct)) !== workspaceId) {
+      return workspaceError(c, WORKSPACE_ERROR_CODES.MISMATCH, '目标故事不在当前工作空间', 403);
+    }
     const story = await storyRepo.findById(id);
     await storyRepo.delete(id);
     // 删除 UserStory 是高影响写入（§4.1）——删后实体不复存在，账本是唯一留痕
@@ -211,12 +250,17 @@ export const storiesRoutes = new Hono()
   })
   // POST /api/stories/:id/status (状态流转 + 记录)
   .post('/:id/status', zValidator('json', updateStatusSchema), async (c) => {
+    const workspaceId = scopeOf(c);
     const id = c.req.param('id');
     const input = c.req.valid('json');
     const existing = await storyRepo.findById(id);
 
     if (!existing) {
       return c.json({ error: `Story ${id} not found` }, 404);
+    }
+    const ownerProduct = await productIdOfStory(id);
+    if (!ownerProduct || (await workspaceOfProduct(ownerProduct)) !== workspaceId) {
+      return workspaceError(c, WORKSPACE_ERROR_CODES.MISMATCH, '目标故事不在当前工作空间', 403);
     }
     if (input.status === 'cancelled' && !input.reason?.trim()) {
       return c.json({ error: 'Cancellation reason is required' }, 400);

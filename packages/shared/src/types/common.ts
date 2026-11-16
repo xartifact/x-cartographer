@@ -188,7 +188,13 @@ export interface StatusChangeRecord {
     | "system_module"
     | "user_activity"
     | "product"
-    | "user_task";
+    | "user_task"
+    /** 关系事件投影入口（正文在 product_relationship_events 专用表） */
+    | "product_relationship"
+    /** 工作空间自身的变更记账（scope 根） */
+    | "workspace"
+    /** 产品族自身的变更记账（scope 由所属空间决定） */
+    | "product_family";
 
   /** 变更前的状态 */
   previous_status: string;
@@ -213,7 +219,10 @@ export type ConstraintLedgerEntityType =
   | "user_activity"
   | "product"
   | "user_task"
-  | "milestone";
+  | "milestone"
+  /** 工作空间与产品族同属约束空间（design §3.1：写入须带 provenance 并留证据） */
+  | "workspace"
+  | "product_family";
 
 /**
  * 约束写入协议的账本状态值（domain-model.md §4.1 方案 B）。

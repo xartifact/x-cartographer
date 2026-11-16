@@ -2,7 +2,8 @@
 
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api/client";
-import { toApiError } from "@/lib/api/error";
+import { toApiError } from "@/lib/api/error";import { scopedKey, useQueryScope } from "@/lib/api/query-keys";
+
 import type {
   AdrRecord,
   AdrReview,
@@ -24,8 +25,9 @@ import type {
 // ─── Query Hooks ───────────────────────────────────────────────
 
 export function useCurrentConstitution(productId: string) {
+  const scope = useQueryScope();
   return useQuery({
-    queryKey: ["constitution", "current", productId],
+    queryKey: scopedKey(scope, "constitution", "current", productId),
     queryFn: async (): Promise<CurrentConstitution | null> => {
       // 必须走 `/current` 子路径（折叠结果）；`adr-records.$get` 是账本列表，形状完全不同
       const res = await api.api["adr-records"].current.$get({ query: { productId } });
@@ -35,26 +37,28 @@ export function useCurrentConstitution(productId: string) {
       if (!data || typeof data !== "object" || "error" in data || Array.isArray(data)) return null;
       return data as unknown as CurrentConstitution;
     },
-    enabled: !!productId,
+    enabled: Boolean(scope.workspaceId) && (!!productId),
   });
 }
 
 export function useAdrRecords(productId: string) {
+  const scope = useQueryScope();
   return useQuery({
-    queryKey: ["constitution", "adr-records", productId],
+    queryKey: scopedKey(scope, "constitution", "adr-records", productId),
     queryFn: async (): Promise<AdrRecord[]> => {
       const res = await api.api["adr-records"].$get({ query: { productId } });
       if (!res.ok) throw await toApiError(res, "加载 ADR 列表失败");
       const data = await res.json();
       return Array.isArray(data) ? (data as AdrRecord[]) : [];
     },
-    enabled: !!productId,
+    enabled: Boolean(scope.workspaceId) && (!!productId),
   });
 }
 
 export function useAdrRecord(id: string) {
+  const scope = useQueryScope();
   return useQuery({
-    queryKey: ["constitution", "adr-record", id],
+    queryKey: scopedKey(scope, "constitution", "adr-record", id),
     queryFn: async (): Promise<AdrRecord | null> => {
       const res = await api.api["adr-records"][":id"].$get({ param: { id } });
       if (!res.ok) throw await toApiError(res, "加载 ADR 数据失败");
@@ -62,13 +66,14 @@ export function useAdrRecord(id: string) {
       if (!data || typeof data !== "object" || "error" in data) return null;
       return data as unknown as AdrRecord;
     },
-    enabled: !!id,
+    enabled: Boolean(scope.workspaceId) && (!!id),
   });
 }
 
 export function useConstitutionAsOfMilestone(milestoneId: string) {
+  const scope = useQueryScope();
   return useQuery({
-    queryKey: ["constitution", "as-of-milestone", milestoneId],
+    queryKey: scopedKey(scope, "constitution", "as-of-milestone", milestoneId),
     queryFn: async (): Promise<CurrentConstitution | null> => {
       const res = await api.api["adr-records"]["as-of-milestone"].$get({
         query: { milestoneId },
@@ -79,30 +84,31 @@ export function useConstitutionAsOfMilestone(milestoneId: string) {
       if (!data || typeof data !== "object" || "error" in data) return null;
       return data as unknown as CurrentConstitution;
     },
-    enabled: !!milestoneId,
+    enabled: Boolean(scope.workspaceId) && (!!milestoneId),
   });
 }
 
 // ─── Mutation Hooks ────────────────────────────────────────────
 
+/** 创建 ADR 的响应：服务端 201 回 { success, id, status, warnings? } */
+export interface CreateAdrResult {
+  success: boolean;
+  id: string;
+  status: AdrStatus;
+  warnings?: string;
+}
+
 export function useCreateAdrRecord() {
   const queryClient = useQueryClient();
 
-  return useMutation({
-    mutationFn: async (dto: CreateAdrRecordDTO) => {
+  return useMutation<CreateAdrResult, Error, CreateAdrRecordDTO>({
+    mutationFn: async (dto) => {
       const res = await api.api["adr-records"].$post({ json: dto });
       if (!res.ok) throw await toApiError(res, "创建 ADR 失败");
-      return res.json();
+      return (await res.json()) as CreateAdrResult;
     },
-    onSuccess: (_data, variables) => {
-      queryClient.invalidateQueries({ queryKey: ["constitution"] });
-      queryClient.invalidateQueries({ queryKey: ["status-changes"] });
-      queryClient.invalidateQueries({
-        queryKey: ["constitution", "current", variables.product_id],
-      });
-      queryClient.invalidateQueries({
-        queryKey: ["constitution", "adr-records", variables.product_id],
-      });
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["w"] });
     },
   });
 }
@@ -128,8 +134,8 @@ export function useUpdateAdrStatus() {
       return res.json();
     },
     onSuccess: (_data, variables) => {
-      queryClient.invalidateQueries({ queryKey: ["constitution"] });
-      queryClient.invalidateQueries({ queryKey: ["status-changes"] });
+      queryClient.invalidateQueries({ queryKey: ["w"] });
+      queryClient.invalidateQueries({ queryKey: ["w"] });
       queryClient.invalidateQueries({ queryKey: ["constitution", "current", variables.productId] });
       queryClient.invalidateQueries({
         queryKey: ["constitution", "adr-records", variables.productId],
@@ -140,9 +146,10 @@ export function useUpdateAdrStatus() {
 }
 
 export function useAdrReview(id: string) {
+  const scope = useQueryScope();
   return useQuery({
-    queryKey: ["constitution", "review", id],
-    enabled: !!id,
+    queryKey: scopedKey(scope, "constitution", "review", id),
+    enabled: Boolean(scope.workspaceId) && (!!id),
     refetchOnWindowFocus: false,
     queryFn: async (): Promise<AdrReview> => {
       const res = await api.api["adr-records"][":id"].review.$get({ param: { id } });

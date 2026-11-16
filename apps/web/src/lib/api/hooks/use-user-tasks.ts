@@ -2,7 +2,8 @@
 
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api/client";
-import { toApiError } from "@/lib/api/error";
+import { toApiError } from "@/lib/api/error";import { scopedKey, useQueryScope } from "@/lib/api/query-keys";
+
 import type { CreateUserTaskDTO, UpdateUserTaskDTO } from "@x-cartographer/shared";
 
 /**
@@ -16,14 +17,15 @@ import type { CreateUserTaskDTO, UpdateUserTaskDTO } from "@x-cartographer/share
 // ─── Query Hooks ───────────────────────────────────────────────
 
 export function useUserTasksByActivity(activityId: string) {
+  const scope = useQueryScope();
   return useQuery({
-    queryKey: ["user-tasks", activityId],
+    queryKey: scopedKey(scope, "user-tasks", activityId),
     queryFn: async () => {
       const res = await api.api["user-tasks"].$get({ query: { activityId } });
       if (!res.ok) throw await toApiError(res, "加载用户任务失败");
       return res.json();
     },
-    enabled: !!activityId,
+    enabled: Boolean(scope.workspaceId) && (!!activityId),
   });
 }
 
@@ -44,8 +46,8 @@ export function useCreateUserTask() {
     },
     onSuccess: (_data, variables) => {
       queryClient.invalidateQueries({ queryKey: ["user-tasks", variables.activity_id] });
-      queryClient.invalidateQueries({ queryKey: ["products"] });
-      queryClient.invalidateQueries({ queryKey: ["user-tasks"] });
+      queryClient.invalidateQueries({ queryKey: ["w"] });
+      queryClient.invalidateQueries({ queryKey: ["w"] });
     },
   });
 }
@@ -64,8 +66,8 @@ export function useUpdateUserTask() {
       if (variables.activityId) {
         queryClient.invalidateQueries({ queryKey: ["user-tasks", variables.activityId] });
       }
-      queryClient.invalidateQueries({ queryKey: ["products"] });
-      queryClient.invalidateQueries({ queryKey: ["user-tasks"] });
+      queryClient.invalidateQueries({ queryKey: ["w"] });
+      queryClient.invalidateQueries({ queryKey: ["w"] });
     },
   });
 }
@@ -80,8 +82,8 @@ export function useDeleteUserTask() {
       return res.json();
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["products"] });
-      queryClient.invalidateQueries({ queryKey: ["user-tasks"] });
+      queryClient.invalidateQueries({ queryKey: ["w"] });
+      queryClient.invalidateQueries({ queryKey: ["w"] });
     },
   });
 }
@@ -90,8 +92,9 @@ export function useDeleteUserTask() {
 
 /** 按产品拉全部用户任务（跨活动，页面聚合视图用） */
 export function useUserTasksByProduct(productId: string) {
+  const scope = useQueryScope();
   return useQuery({
-    queryKey: ["user-tasks", "product", productId],
+    queryKey: scopedKey(scope, "user-tasks", "product", productId),
     queryFn: async () => {
       const res = await api.api["user-tasks"].$get({
         query: { productId },
@@ -100,6 +103,6 @@ export function useUserTasksByProduct(productId: string) {
       const data = await res.json();
       return Array.isArray(data) ? data : [];
     },
-    enabled: !!productId,
+    enabled: Boolean(scope.workspaceId) && (!!productId),
   });
 }

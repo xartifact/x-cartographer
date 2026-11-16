@@ -1,4 +1,4 @@
-export { ProductRepository } from "./product.repository";
+export { ProductRepository, ProductReferencedError } from "./product.repository";
 export { UserActivityRepository } from "./user-activity.repository";
 export { StoryRepository } from "./story.repository";
 export { DevTaskRepository } from "./dev-task.repository";
@@ -8,6 +8,19 @@ export { AdrRepository, AdrReviewError } from "./adr.repository";
 export { SystemModuleRepository } from "./system-module.repository";
 export type { SystemModuleInput } from "./system-module.repository";
 export { AppSettingsRepository } from "./app-settings.repository";
+export { WorkspaceRepository, isUniqueViolation } from "./workspace.repository";
+export { WorkspaceError, workspaceErrorBody } from "./workspace-error";
+export {
+  ProductFamilyRepository,
+  getProductFamilyRepository,
+} from "./product-family.repository";
+export { preflightTransfer, commitTransfer, indexEvidenceScope } from "./transfer.repository";
+export {
+  ProductRelationshipRepository,
+  ProductRelationshipError,
+  productRelationshipRepository,
+  relationshipErrorBody,
+} from "./product-relationship.repository";
 
 // 单例实例
 import { ProductRepository } from "./product.repository";

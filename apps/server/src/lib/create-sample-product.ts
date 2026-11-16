@@ -9,7 +9,7 @@ import {
   statusChanges,
 } from "@x-cartographer/db";
 /** IDs are reserved before entering the transaction, avoiding a second PGlite connection/query during it. */
-export async function createSampleProduct() {
+export async function createSampleProduct(workspaceId: string) {
   const id = await generateShortId("product");
   const activityIds = [
     await generateShortId("userActivity"),
@@ -28,6 +28,8 @@ export async function createSampleProduct() {
       name: "示例产品 · 电商平台",
       description: "完整示例：活动 → 用户步骤 → 故事 → 研发任务。可自由修改。",
       provenance: "imported",
+      // scope 根：示例产品也必须落在请求方声明的空间里，否则它只存在于「无空间」状态
+      workspaceId,
       settings: {
         auto_save: true,
         display_preferences: {

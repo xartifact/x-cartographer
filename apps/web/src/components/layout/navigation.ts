@@ -4,6 +4,7 @@
 
 import {
   LayoutDashboard,
+  Boxes,
   FolderKanban,
   Map,
   CheckSquare,
@@ -11,6 +12,7 @@ import {
   ChevronRight,
   Home,
   Layers,
+  Network,
 } from 'lucide-react';
 import { NavItem } from './types';
 
@@ -35,6 +37,20 @@ export const mainNavItems: NavItem[] = [
     label: '产品列表',
     href: '/products',
     icon: FolderKanban,
+  },
+  {
+    // 全局产品组合视图：不依赖「当前产品」，未选择产品时也可进入
+    id: 'portfolio',
+    label: '产品组合',
+    href: '/portfolio',
+    icon: Network,
+  },
+  {
+    // 空间发现/管理入口：不受「当前产品」影响，任何页面都能进
+    id: 'workspaces',
+    label: '工作空间',
+    href: '/workspaces',
+    icon: Boxes,
   },
   {
     id: 'settings',

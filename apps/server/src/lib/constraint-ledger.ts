@@ -31,6 +31,12 @@ export async function recordConstraintWrite(input: {
   action: string;
   provenance?: Provenance;
   changedBy?: string;
+  /**
+   * 归属产品键。**system_module 必填**——模块身份是 `(product_id, slug)` 复合键，
+   * 缺产品键就无法解析 scope，该条证据会变成不可见（fail-closed）。
+   * 其余实体可省略（经真实父链解析）。
+   */
+  ownerProductId?: string | null;
 }): Promise<void> {
   const prov = input.provenance ?? 'agent_inferred';
   try {
@@ -43,7 +49,7 @@ export async function recordConstraintWrite(input: {
       reason: `[constraint-impact:high provenance=${prov}] ${input.action}`,
       changed_by: input.changedBy,
       changed_at: new Date().toISOString(),
-    });
+    }, { ownerProductId: input.ownerProductId ?? null });
   } catch (err) {
     console.error(
       `[constraint-ledger] 账本写入失败（业务写入不受影响）: entity=${input.entityType}/${input.entityId}`,

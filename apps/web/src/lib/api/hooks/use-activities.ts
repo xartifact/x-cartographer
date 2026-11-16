@@ -2,7 +2,8 @@
 
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api/client";
-import { toApiError } from "@/lib/api/error";
+import { toApiError } from "@/lib/api/error";import { scopedKey, useQueryScope } from "@/lib/api/query-keys";
+
 import type { CreateUserActivityDTO, UpdateUserActivityDTO } from "@x-cartographer/shared";
 
 /**
@@ -13,14 +14,15 @@ import type { CreateUserActivityDTO, UpdateUserActivityDTO } from "@x-cartograph
 // ─── Query Hooks ───────────────────────────────────────────────
 
 export function useActivitiesByProduct(productId: string) {
+  const scope = useQueryScope();
   return useQuery({
-    queryKey: ["user-activities", productId],
+    queryKey: scopedKey(scope, "user-activities", productId),
     queryFn: async () => {
       const res = await api.api["user-activities"].$get({ query: { productId } });
       if (!res.ok) throw await toApiError(res, "请求失败，请重试");
       return res.json();
     },
-    enabled: !!productId,
+    enabled: Boolean(scope.workspaceId) && (!!productId),
   });
 }
 
@@ -43,7 +45,7 @@ export function useCreateActivity() {
     onSuccess: (_data, variables) => {
       queryClient.invalidateQueries({ queryKey: ["user-activities", variables.productId] });
       // Also invalidate parent product (deep tree)
-      queryClient.invalidateQueries({ queryKey: ["products"] });
+      queryClient.invalidateQueries({ queryKey: ["w"] });
     },
   });
 }
@@ -59,7 +61,7 @@ export function useUpdateActivity() {
       return res.json();
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["products"] });
+      queryClient.invalidateQueries({ queryKey: ["w"] });
     },
   });
 }
@@ -74,7 +76,7 @@ export function useDeleteActivity() {
       return res.json();
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["products"] });
+      queryClient.invalidateQueries({ queryKey: ["w"] });
     },
   });
 }

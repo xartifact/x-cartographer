@@ -29,6 +29,20 @@ RUN bun run --cwd apps/web build
 FROM oven/bun:1-alpine AS runner
 WORKDIR /app
 
+# 构建来源写进 OCI 标准 label。
+#
+# 只写 label，不注入 APP_VERSION/GIT_COMMIT_HASH 环境变量：应用**不读**这些变量
+# （全仓无消费者），宣称"注入到 runtime"会是一个假承诺。部署侧用
+# `docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}'`
+# 校验，这是唯一可机器验证的构建来源。
+ARG GIT_COMMIT_HASH=unknown
+ARG BUILD_REF=unknown
+LABEL org.opencontainers.image.revision="${GIT_COMMIT_HASH}" \
+      org.opencontainers.image.ref.name="${BUILD_REF}" \
+      org.opencontainers.image.source="https://github.com/${BUILD_REPO:-xartifact/x-cartographer}" \
+      org.opencontainers.image.title="x-cartographer" \
+      org.opencontainers.image.licenses="UNLICENSED"
+
 # 复制安装好的依赖（含 workspace 链接）
 COPY --from=deps /app/node_modules ./node_modules
 COPY --from=deps /app/apps/web/node_modules ./apps/web/node_modules

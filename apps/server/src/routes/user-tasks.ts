@@ -4,10 +4,18 @@
 import { Hono } from 'hono';
 import { zValidator } from '@hono/zod-validator';
 import { z } from 'zod';
-import { ensureDb } from '@x-cartographer/db';
-import { generateShortId } from '@x-cartographer/db';
-import { userTasks, userActivities } from '@x-cartographer/db';
+import {
+  ensureDb,
+  generateShortId,
+  productIdOfActivity,
+  productIdOfUserTask,
+  userTasks,
+  userActivities,
+  workspaceOfProduct,
+} from '@x-cartographer/db';
+import { WORKSPACE_ERROR_CODES } from '@x-cartographer/shared';
 import { eq, asc } from 'drizzle-orm';
+import { requireWorkspace, scopeOf, workspaceError, type ScopeEnv } from '../middleware/workspace-scope';
 
 const createUserTaskSchema = z.object({
   activityId: z.string(),
@@ -25,14 +33,21 @@ const updateUserTaskSchema = z.object({
   provenance: z.enum(['human_asserted', 'agent_inferred', 'imported']).optional(),
 });
 
-export const userTasksRoutes = new Hono()
+export const userTasksRoutes = new Hono<ScopeEnv>()
+  .use('*', requireWorkspace())
   // GET /api/user-tasks?activityId= 或 ?productId=（二选一）
   .get('/', async (c) => {
+    const workspaceId = scopeOf(c);
     const activityId = c.req.query('activityId');
     const productId = c.req.query('productId');
     if (!activityId && !productId) {
       return c.json({ error: 'activityId or productId required' }, 400);
     }
+    // 父 ID 必须先落本 scope：越界返回空数组（与列表语义一致，不泄露存在性）
+    const ownerProduct = activityId
+      ? await productIdOfActivity(activityId)
+      : (productId as string);
+    if (!ownerProduct || (await workspaceOfProduct(ownerProduct)) !== workspaceId) return c.json([]);
     const db = await ensureDb();
     const rows = activityId
       ? await db
@@ -68,7 +83,12 @@ export const userTasksRoutes = new Hono()
   })
   // POST /api/user-tasks
   .post('/', zValidator('json', createUserTaskSchema), async (c) => {
+    const workspaceId = scopeOf(c);
     const input = c.req.valid('json');
+    const ownerProduct = await productIdOfActivity(input.activityId);
+    if (!ownerProduct || (await workspaceOfProduct(ownerProduct)) !== workspaceId) {
+      return workspaceError(c, WORKSPACE_ERROR_CODES.MISMATCH, '目标活动不在当前工作空间', 403);
+    }
     const id = await generateShortId('userTask');
     const db = await ensureDb();
     const now = new Date();
@@ -86,7 +106,20 @@ export const userTasksRoutes = new Hono()
   })
   // PATCH /api/user-tasks/:id
   .patch('/:id', zValidator('json', updateUserTaskSchema), async (c) => {
+    const workspaceId = scopeOf(c);
+    const userTaskId = c.req.param('id');
+    const currentProduct = await productIdOfUserTask(userTaskId);
+    if (currentProduct && (await workspaceOfProduct(currentProduct)) !== workspaceId) {
+      return workspaceError(c, WORKSPACE_ERROR_CODES.MISMATCH, '目标用户任务不在当前工作空间', 403);
+    }
     const input = c.req.valid('json');
+    // 改挂活动时也要校验收到的父 ID 属同一空间
+    if (input.activityId !== undefined) {
+      const nextProduct = await productIdOfActivity(input.activityId);
+      if (!nextProduct || (await workspaceOfProduct(nextProduct)) !== workspaceId) {
+        return workspaceError(c, WORKSPACE_ERROR_CODES.MISMATCH, '目标活动不在当前工作空间', 403);
+      }
+    }
     const db = await ensureDb();
     const updateData: Record<string, unknown> = { updatedAt: new Date() };
     if (input.name !== undefined) updateData.name = input.name;
@@ -99,7 +132,13 @@ export const userTasksRoutes = new Hono()
   })
   // DELETE /api/user-tasks/:id
   .delete('/:id', async (c) => {
+    const workspaceId = scopeOf(c);
+    const userTaskId = c.req.param('id');
+    const ownerProduct = await productIdOfUserTask(userTaskId);
+    if (ownerProduct && (await workspaceOfProduct(ownerProduct)) !== workspaceId) {
+      return workspaceError(c, WORKSPACE_ERROR_CODES.MISMATCH, '目标用户任务不在当前工作空间', 403);
+    }
     const db = await ensureDb();
-    await db.delete(userTasks).where(eq(userTasks.id, c.req.param('id')));
+    await db.delete(userTasks).where(eq(userTasks.id, userTaskId));
     return c.json({ success: true });
   });

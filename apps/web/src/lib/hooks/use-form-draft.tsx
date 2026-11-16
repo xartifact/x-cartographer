@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useWorkspaceDraftGuard } from "@/features/workspaces/lib/use-workspace-switch";
+import { useWorkspaceScope } from "@/lib/api/workspace-scope";
 import {
   Button,
   Dialog,
@@ -16,7 +18,30 @@ interface Options<T> {
   close: () => void;
   saving?: boolean;
   version?: string;
+  /**
+   * 可读对象名（如「产品资料的修改」「任务 TASK-12」）。
+   *
+   * 用途：切换工作空间时，若有未保存内容必须阻断并**说清是哪一处**；
+   * 只写「有未保存修改」用户无法判断该去关哪个表单。
+   */
+  label?: string;
+  /** 显式空间（缺省取当前 scope）；用于「不在当前空间的表单」场景与测试 */
+  workspaceId?: string | null;
 }
+/**
+ * 草稿键必须带工作空间。
+ *
+ * 草稿 scope 里既有产品/路径 id（如 `product:new`、`activity:new:/products/X`）也有纯逻辑名，
+ * 这些 id 在不同空间之间**不唯一**（`new` 在每个空间里都存在）。键里不带空间，
+ * A 空间的未保存内容在切到 B 后会被当成 B 的草稿恢复——正是「不能把 A 空间草稿写入 B」。
+ *
+ * 显式 `workspaceId` 优先（测试与迁移向导可指定），否则取当前 scope。
+ */
+function draftScope(scope: string, workspaceId: string | null | undefined): string {
+  const current = workspaceId ?? useWorkspaceScope.getState().workspaceId ?? 'no-scope';
+  return `${current}::${scope}`;
+}
+
 /** Explicitly wired form values only: credentials and confirmation dialogs never enter this store. */
 export function useFormDraft<T>({
   open,
@@ -26,13 +51,25 @@ export function useFormDraft<T>({
   close,
   saving,
   version,
+  label,
+  workspaceId,
 }: Options<T>) {
-  const key = `xcart-form:${location.origin}:${scope}`;
+  // 订阅当前空间：切空间后草稿键随之变化（不是渲染时的一次性读取）
+  const activeWorkspaceId = useWorkspaceScope((state) => state.workspaceId);
+  const key = `xcart-form:${location.origin}:${draftScope(scope, workspaceId ?? activeWorkspaceId)}`;
   const live = useRef({ values, restore, close, saving, version });
   live.current = { values, restore, close, saving, version };
   const baseline = useRef("");
   const active = useRef(false);
   const initialized = useRef(false);
+  /**
+   * 未保存内容 → 阻断空间切换（spec §4.3）。
+   *
+   * 判定用「当前值与打开时基线是否相同」，与关闭确认框同一口径：
+   * 两处若用不同判据，就会出现「关闭时提示、切换时不提示」的漏数据路径。
+   */
+  const dirty = JSON.stringify(values) !== baseline.current;
+  const subject = label ?? scope;
   const [ready, setReady] = useState(false);
   const [exit, setExit] = useState(false);
   const [saved, setSaved] = useState<{ values: T; version?: string } | null>(null);
@@ -122,6 +159,10 @@ export function useFormDraft<T>({
     window.addEventListener("beforeunload", guard);
     return () => window.removeEventListener("beforeunload", guard);
   }, [open, ready, key, persist]);
+  useWorkspaceDraftGuard(`form-draft:${key}`, () =>
+    open && ready && dirty ? `${subject}尚未保存` : null,
+  );
+
   const clear = () => {
     active.current = false;
     setReady(false);

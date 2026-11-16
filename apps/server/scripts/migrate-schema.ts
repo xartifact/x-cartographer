@@ -17,6 +17,8 @@ import {
   rowsOf,
   ADR_REVIEW_DDL,
   AGENT_CLAIM_DDL,
+  PRODUCT_RELATIONSHIP_DDL,
+  WORKSPACE_DDL,
   type DbInstance,
 } from "@x-cartographer/db";
 
@@ -37,6 +39,12 @@ const exec = async (s: string, label: string): Promise<void> => {
 
 /** 幂等 DDL 清单：每项 = { label, statements }。新增迁移在此追加。 */
 const MIGRATIONS: Array<{ since: string; label: string; statements: string[] }> = [
+  { since: "0012", label: "Product relationships (capability supply/demand)", statements: PRODUCT_RELATIONSHIP_DDL },
+  {
+    since: "0013",
+    label: "Workspaces, product families and evidence scope index",
+    statements: WORKSPACE_DDL,
+  },
   { since: "0011", label: "Agent execution claim identity", statements: AGENT_CLAIM_DDL },
   {
     since: "0010",

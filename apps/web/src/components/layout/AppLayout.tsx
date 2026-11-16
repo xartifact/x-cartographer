@@ -10,6 +10,7 @@ import { useProjectStore, selectActiveProjectId } from "@/features/projects/stor
 import { useProduct } from "@/lib/api/hooks";
 import { AppLayoutProps } from "./types";
 import { OnboardingGate } from "@/features/onboarding";
+import { WorkspaceScopeGate } from "@/features/workspaces/components/workspace-scope-gate";
 
 /**
  * AppLayout - 全局应用布局组件
@@ -72,6 +73,12 @@ export function AppLayout({
       {/* 顶部栏 */}
       <Header onMenuClick={() => toggleMobileSidebar()} />
 
+      {/*
+        Workspace 门：无 scope 时只渲染「发现/选择/创建」界面，业务页面不挂载，
+        因此不可能出现「先发一次无 scope 业务请求」的路径。
+        它放在 Layout 而不是每个页面：隔离是所有页面共享的前提，逐页守卫必然漏。
+      */}
+
       <div className="flex">
         {/* 侧边栏 - 桌面端 */}
         {showSidebar && !isProjectPage && (
@@ -112,7 +119,9 @@ export function AppLayout({
               : "ml-0",
           )}
         >
-          <div className="container mx-auto p-4 md:p-6">{children}</div>
+          <div className="container mx-auto p-4 md:p-6">
+            <WorkspaceScopeGate>{children}</WorkspaceScopeGate>
+          </div>
         </main>
         <OnboardingGate />
       </div>

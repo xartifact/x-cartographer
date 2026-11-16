@@ -2,7 +2,8 @@
 
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api/client";
-import { toApiError } from "@/lib/api/error";
+import { toApiError } from "@/lib/api/error";import { scopedKey, useQueryScope } from "@/lib/api/query-keys";
+
 import type { Priority, StoryStatus } from "@x-cartographer/shared";
 
 /**
@@ -47,26 +48,28 @@ export interface UpdateStoryStatusVariables {
 // ─── Query Hooks ───────────────────────────────────────────────
 
 export function useStory(id: string) {
+  const scope = useQueryScope();
   return useQuery({
-    queryKey: ["stories", id],
+    queryKey: scopedKey(scope, "stories", id),
     queryFn: async () => {
       const res = await api.api.stories[":id"].$get({ param: { id } });
       if (!res.ok) throw await toApiError(res, "请求失败，请重试");
       return res.json();
     },
-    enabled: !!id,
+    enabled: Boolean(scope.workspaceId) && (!!id),
   });
 }
 
 export function useStoriesByActivity(activityId: string) {
+  const scope = useQueryScope();
   return useQuery({
-    queryKey: ["stories", "activity", activityId],
+    queryKey: scopedKey(scope, "stories", "activity", activityId),
     queryFn: async () => {
       const res = await api.api.stories.$get({ query: { activityId } });
       if (!res.ok) throw await toApiError(res, "请求失败，请重试");
       return res.json();
     },
-    enabled: !!activityId,
+    enabled: Boolean(scope.workspaceId) && (!!activityId),
   });
 }
 
@@ -85,7 +88,7 @@ export function useCreateStory() {
     },
     onSuccess: (_data, variables) => {
       queryClient.invalidateQueries({ queryKey: ["stories", "activity", variables.activityId] });
-      queryClient.invalidateQueries({ queryKey: ["products"] });
+      queryClient.invalidateQueries({ queryKey: ["w"] });
     },
   });
 }
@@ -101,7 +104,7 @@ export function useUpdateStory() {
       return res.json();
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["products"] });
+      queryClient.invalidateQueries({ queryKey: ["w"] });
     },
   });
 }
@@ -116,7 +119,7 @@ export function useDeleteStory() {
       return res.json();
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["products"] });
+      queryClient.invalidateQueries({ queryKey: ["w"] });
     },
   });
 }
@@ -135,7 +138,7 @@ export function useUpdateStoryStatus() {
       // Invalidate the specific story
       queryClient.invalidateQueries({ queryKey: ["stories", variables.id] });
       // Invalidate the parent project (contains all nested data)
-      queryClient.invalidateQueries({ queryKey: ["products"] });
+      queryClient.invalidateQueries({ queryKey: ["w"] });
       // Invalidate status history
       queryClient.invalidateQueries({ queryKey: ["status-changes", variables.id] });
     },

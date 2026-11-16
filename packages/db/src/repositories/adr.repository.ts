@@ -7,6 +7,7 @@ import { ensureDb, type DbInstance } from "../db/client";
 import { generateShortId } from "../lib/short-id";
 import { adrRecords } from "../db/schema/adr-records";
 import { statusChanges } from "../db/schema/status-changes";
+import { indexStatusChangeScope } from "../lib/scope";
 import { milestones } from "../db/schema/milestones";
 import { SystemModuleRepository } from "./system-module.repository";
 import type {
@@ -14,6 +15,7 @@ import type {
   AdrStatus,
   CreateAdrRecordDTO,
   CurrentConstitution,
+  TechStackEntry,
 } from "@x-cartographer/shared";
 
 /**
@@ -284,6 +286,8 @@ export class AdrRepository {
       reason,
       changedAt: new Date(),
     });
+    // 证据 scope 投影（adr → 经 product 父链）
+    await indexStatusChangeScope(db as never, eventId, "adr", record.id);
   }
 
   async create(dto: CreateAdrRecordDTO): Promise<AdrRecord> {
@@ -450,6 +454,53 @@ export class AdrRepository {
     return foldConstitution(
       snapshot.records.filter((r) => this.acceptedAt(r, snapshot.history) !== null),
     );
+  }
+
+  /**
+   * 批量取各产品的**生效**技术栈（产品目录聚合用）。
+   *
+   * 与 `getCurrentConstitution` 同一套生效规则：只折叠 `acceptedAt !== null` 的
+   * 记录，因此 `proposed` 未采纳、`rejected`、被 `superseded`/`deprecated` 的
+   * 提案都不会进入结果——它们在折叠前就被过滤掉了。
+   *
+   * 查询次数固定为 2（不随产品数增长）：一次取全部产品的 ADR 记录，
+   * 一次取这些记录的本地账本历史，随后在内存里逐产品折叠。
+   */
+  async getEffectiveTechStacks(
+    productIds: readonly string[],
+  ): Promise<Map<string, TechStackEntry[]>> {
+    const result = new Map<string, TechStackEntry[]>();
+    for (const id of productIds) result.set(id, []);
+    if (!productIds.length) return result;
+
+    const db = await ensureDb();
+    const rows = await db
+      .select()
+      .from(adrRecords)
+      .where(inArray(adrRecords.projectId, [...productIds]))
+      .orderBy(asc(adrRecords.projectId), asc(adrRecords.seq));
+    if (!rows.length) return result;
+
+    const ids = rows.map((r) => r.id);
+    const history = await db
+      .select()
+      .from(statusChanges)
+      .where(and(eq(statusChanges.entityType, "adr"), inArray(statusChanges.entityId, ids)))
+      .orderBy(asc(statusChanges.seq));
+
+    const byProduct = new Map<string, AdrRecord[]>();
+    for (const row of rows) {
+      const record = this.toRecord(row);
+      const bucket = byProduct.get(record.product_id);
+      if (bucket) bucket.push(record);
+      else byProduct.set(record.product_id, [record]);
+    }
+
+    for (const [productId, records] of byProduct) {
+      const effective = records.filter((r) => this.acceptedAt(r, history) !== null);
+      result.set(productId, foldConstitution(effective).tech_stack);
+    }
+    return result;
   }
 
   async getCurrentConstitution(productId: string): Promise<CurrentConstitution> {

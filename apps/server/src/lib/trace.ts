@@ -184,8 +184,12 @@ export async function traceByQuery(query: {
   storyId?: string;
   moduleId?: string;
   adrId?: string;
+  /** 模块追踪必须带产品键（模块身份是 `(product_id, slug)` 复合键）；其余类型忽略 */
+  productId?: string;
 }): Promise<TraceResult | { error: string }> {
-  const provided = Object.entries(query).filter(([, v]) => v !== undefined && v !== '');
+  // productId 只是模块的定位键，不是第四个入口；不参与「只能选一个」的计数
+  const { productId, ...entry } = query;
+  const provided = Object.entries(entry).filter(([, v]) => v !== undefined && v !== '');
   if (provided.length === 0) {
     return { error: '需要 storyId | moduleId | adrId 之一' };
   }

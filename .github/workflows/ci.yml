@@ -56,3 +56,8 @@ jobs:
       # 找不到测试文件（且误收 e2e 的 Playwright spec 与别处的 bun:test 文件）
       - name: Run web unit tests
         run: bun run --cwd apps/web test
+
+      # web 单元测试通过 ≠ web 可构建。类型检查走的是 tsc，构建还涉及 Vite 的
+      # 转换、CSS 与产物生成；只在 docker build 里构建意味着 PR 阶段看不到构建失败。
+      - name: Build web
+        run: bun run --cwd apps/web build

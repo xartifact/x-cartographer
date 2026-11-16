@@ -1,14 +1,24 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider, focusManager } from "@tanstack/react-query";
 import { act, cleanup, renderHook } from "@testing-library/react";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useActiveAgentTasks } from "./use-dev-tasks";
+import { useWorkspaceScope } from "@/lib/api/workspace-scope";
 const fetchActive = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/api/client", () => ({
   api: { api: { "dev-tasks": { active: { $get: fetchActive } } } },
 }));
+/**
+ * 并行板跨产品但**不跨空间**（contract §4）：无 scope 时 hook 故意不发请求。
+ * 因此本测试先给出一个空间——这不是绕过隔离，而是该功能的正常前置。
+ */
+beforeEach(() => {
+  useWorkspaceScope.getState().setWorkspaceId("WS-TEST");
+});
+
 afterEach(() => {
   cleanup();
+  useWorkspaceScope.getState().setWorkspaceId(null);
   focusManager.setFocused(undefined);
   vi.useRealTimers();
   vi.restoreAllMocks();

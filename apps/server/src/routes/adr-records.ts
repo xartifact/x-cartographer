@@ -2,11 +2,25 @@
 // docs/design/technical-constitution.md §3；镜像 milestones.ts 的 zod+Hono 写法。
 // 约束写入协议（高影响非人主张落 proposed）见 docs/design/domain-model.md §4.1/§4.4。
 
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { zValidator } from "@hono/zod-validator";
 import { z } from "zod";
-import { AdrRepository, AdrReviewError, createLogger } from "@x-cartographer/db";
+import {
+  AdrRepository,
+  AdrReviewError,
+  createLogger,
+  productIdOfAdr,
+  productIdOfMilestone,
+  workspaceOfProduct,
+} from "@x-cartographer/db";
+import { WORKSPACE_ERROR_CODES } from "@x-cartographer/shared";
 import { resolveAdrCreateStatus } from "../lib/constraint-impact";
+import {
+  requireWorkspace,
+  scopeOf,
+  workspaceError,
+  type ScopeEnv,
+} from "../middleware/workspace-scope";
 
 // §3.1 状态机：proposed → accepted | rejected；accepted → deprecated | superseded。
 // `rejected`（评估过、决定不做）必须可写入——否则该状态在 shared 类型/db schema/repo 里
@@ -92,13 +106,40 @@ const transitionStatusSchema = z.object({
 const log = createLogger("adr-records");
 const adrRepo = new AdrRepository();
 
-export const adrRecordsRoutes = new Hono()
+/**
+ * ADR body 里的 productId 归属校验（写路径前置）。
+ * 返回 null 表示可继续；否则给出应返回的响应。
+ */
+async function requireProductInScope(
+  c: Context<ScopeEnv>,
+  productId: string,
+): Promise<Response | null> {
+  const workspaceId = scopeOf(c);
+  if ((await workspaceOfProduct(productId)) !== workspaceId) {
+    return workspaceError(c, WORKSPACE_ERROR_CODES.MISMATCH, "目标产品不在当前工作空间", 403);
+  }
+  return null;
+}
+
+/** ADR id → 本空间校验；`null` 表示 ADR 不存在或跨空间（调用方按场景处理） */
+async function adrInScope(c: Context<ScopeEnv>, adrId: string): Promise<boolean> {
+  const productId = await productIdOfAdr(adrId);
+  if (!productId) return false;
+  return (await workspaceOfProduct(productId)) === scopeOf(c);
+}
+
+export const adrRecordsRoutes = new Hono<ScopeEnv>()
+  .use("*", requireWorkspace())
   .onError((error, c) => {
     if (error instanceof AdrReviewError)
       return c.json({ error: error.code, detail: error.message }, error.status);
     throw error;
   })
-  .get("/:id/review", async (c) => c.json(await adrRepo.getReview(c.req.param("id"))))
+  // GET /api/adr-records/:id/review —— 跨空间 200 + null（评审属于该决策，不跨域暴露）
+  .get("/:id/review", async (c) => {
+    if (!(await adrInScope(c, c.req.param("id")))) return c.json(null);
+    return c.json(await adrRepo.getReview(c.req.param("id")));
+  })
   .post(
     "/:id/review",
     zValidator(
@@ -111,24 +152,36 @@ export const adrRecordsRoutes = new Hono()
         blocking: z.boolean().optional(),
       }),
     ),
-    async (c) => c.json(await adrRepo.addReviewEvent(c.req.param("id"), c.req.valid("json")), 201),
+    async (c) => {
+      const id = c.req.param("id");
+      if (!(await adrInScope(c, id))) {
+        return workspaceError(c, WORKSPACE_ERROR_CODES.MISMATCH, "目标 ADR 不在当前工作空间", 403);
+      }
+      return c.json(await adrRepo.addReviewEvent(id, c.req.valid("json")), 201);
+    },
   )
   // GET /api/adr-records?productId=（其余路由统一用 productId，勿再用旧名 projectId）
   .get("/", async (c) => {
     const productId = c.req.query("productId");
     if (!productId) return c.json({ error: "productId required" }, 400);
+    if ((await workspaceOfProduct(productId)) !== scopeOf(c)) return c.json([]);
     return c.json(await adrRepo.listByProject(productId));
   })
   // GET /api/adr-records/current?productId=（折叠后的当前宪法）
   .get("/current", async (c) => {
     const productId = c.req.query("productId");
     if (!productId) return c.json({ error: "productId required" }, 400);
+    if ((await workspaceOfProduct(productId)) !== scopeOf(c)) return c.json(null);
     return c.json(await adrRepo.getCurrentConstitution(productId));
   })
   // GET /api/adr-records/as-of-milestone?milestoneId=（历史架构快照）
   .get("/as-of-milestone", async (c) => {
     const milestoneId = c.req.query("milestoneId");
     if (!milestoneId) return c.json({ error: "milestoneId required" }, 400);
+    const milestoneProduct = await productIdOfMilestone(milestoneId);
+    if (!milestoneProduct || (await workspaceOfProduct(milestoneProduct)) !== scopeOf(c)) {
+      return c.json(null);
+    }
     try {
       return c.json(await adrRepo.getConstitutionAsOfMilestone(milestoneId));
     } catch (e) {
@@ -137,6 +190,7 @@ export const adrRecordsRoutes = new Hono()
   })
   // GET /api/adr-records/:id
   .get("/:id", async (c) => {
+    if (!(await adrInScope(c, c.req.param("id")))) return c.json({ error: "ADR not found" }, 404);
     const rec = await adrRepo.findById(c.req.param("id"));
     if (!rec) return c.json({ error: "ADR not found" }, 404);
     return c.json(rec);
@@ -149,6 +203,8 @@ export const adrRecordsRoutes = new Hono()
   // human_asserted 维持现状：可传 status，缺省仍是 proposed。
   .post("/", zValidator("json", createAdrSchema), async (c) => {
     const input = c.req.valid("json");
+    const violated = await requireProductInScope(c, input.product_id);
+    if (violated) return violated;
     const landing = resolveAdrCreateStatus({
       provenance: input.provenance,
       status: input.status,
@@ -195,6 +251,9 @@ export const adrRecordsRoutes = new Hono()
   .post("/:id/status", zValidator("json", transitionStatusSchema), async (c) => {
     const id = c.req.param("id");
     const input = c.req.valid("json");
+    if (!(await adrInScope(c, id))) {
+      return workspaceError(c, WORKSPACE_ERROR_CODES.MISMATCH, "目标 ADR 不在当前工作空间", 403);
+    }
     if (input.status === "accepted" && !input.reason?.trim()) {
       return c.json(
         {

@@ -1,5 +1,108 @@
 import { eq, and, sql, isNotNull } from "drizzle-orm";
-import { ensureDb } from "../db/client";
+import { ensureDb, rowsOf } from "../db/client";
+import {
+  indexStatusChangeScope,
+  lockClosureWrites,
+  productsOutsideScope,
+} from "../lib/scope";
+
+/**
+ * 任务自身锚定的锁内重验：`story_id` 父链与 `product_id` 都必须落在声明 scope。
+ *
+ * 只校验依赖端是不够的：迁移先提交后，依赖可能仍在原空间（校验通过），
+ * 而本任务的父产品已被迁走 —— 这样仍会写出一条跨空间边。
+ * 双锚同时校验：两者解析出的归属不同（`workspace_anchor_conflict`）也在此拒绝。
+ */
+async function assertTaskAnchorsInScope(
+  db: unknown,
+  storyId: string | null | undefined,
+  productId: string | null | undefined,
+  workspaceId: string | undefined,
+): Promise<void> {
+  if (!workspaceId) return;
+  const { rowsOf } = await import("../db/client");
+  const { sql } = await import("drizzle-orm");
+  const conn = db as { execute: (q: unknown) => Promise<unknown> };
+
+  const storyWs = storyId
+    ? (rowsOf(
+        await conn.execute(sql`
+          SELECT p.workspace_id AS workspace_id
+          FROM user_stories s
+          JOIN user_activities a ON a.id = s.activity_id
+          JOIN products p ON p.id = a.product_id
+          WHERE s.id = ${storyId} LIMIT 1`),
+      )[0]?.workspace_id as string | undefined)
+    : undefined;
+  const productWs = productId
+    ? (rowsOf(
+        await conn.execute(sql`SELECT workspace_id FROM products WHERE id = ${productId} LIMIT 1`),
+      )[0]?.workspace_id as string | undefined)
+    : undefined;
+
+  const { WorkspaceError } = await import("./workspace-error");
+  if (storyWs && productWs && storyWs !== productWs) {
+    throw new WorkspaceError(
+      "workspace_anchor_conflict",
+      "story 归属与 productId 指向不同工作空间（双锚定冲突）",
+      409,
+    );
+  }
+  const resolved = storyWs ?? productWs;
+  if (resolved && resolved !== workspaceId) {
+    throw new WorkspaceError(
+      "workspace_mismatch",
+      "任务锚定的实体不在当前工作空间",
+      403,
+    );
+  }
+}
+
+/**
+ * 依赖边锁内重验：两端任务的产品归属都必须等于声明 scope。
+ *
+ * 任务的产品归属取双锚定（`product_id` 或 story→activity→product）。
+ * 解析不出归属（已删/无锚定）时不在此阻断——那属于悬空或既有的宽松语义，
+ * 由路由层的 dependency-graph 判定；此处只拦「明确落在别的空间」。
+ */
+async function assertDependenciesInScope(
+  db: unknown,
+  dependencyIds: string[],
+  workspaceId: string | undefined,
+): Promise<void> {
+  if (!workspaceId || dependencyIds.length === 0) return;
+  const { rowsOf } = await import("../db/client");
+  const { sql } = await import("drizzle-orm");
+  const conn = db as { execute: (q: unknown) => Promise<unknown> };
+  const list = sql.raw(
+    `ARRAY[${dependencyIds.map((i) => `'${i.replace(/'/g, "''")}'`).join(",")}]::text[]`,
+  );
+  const rows = rowsOf(
+    await conn.execute(sql`
+      SELECT t.id,
+             COALESCE(t.product_id, (
+               SELECT a.product_id FROM user_stories s
+                 JOIN user_activities a ON a.id = s.activity_id
+                WHERE s.id = t.story_id LIMIT 1)) AS resolved_product,
+             (SELECT p.workspace_id FROM products p
+               WHERE p.id = COALESCE(t.product_id, (
+                 SELECT a.product_id FROM user_stories s
+                   JOIN user_activities a ON a.id = s.activity_id
+                  WHERE s.id = t.story_id LIMIT 1))) AS workspace_id
+      FROM dev_tasks t WHERE t.id = ANY(${list})`),
+  );
+  const outside = rows
+    .filter((r) => typeof r.workspace_id === "string" && r.workspace_id !== workspaceId)
+    .map((r) => String(r.id));
+  if (outside.length) {
+    const { WorkspaceError } = await import("./workspace-error");
+    throw new WorkspaceError(
+      "workspace_mismatch",
+      `依赖任务不在当前工作空间：${outside.join(", ")}`,
+      403,
+    );
+  }
+}
 import { devTasks } from "../db/schema/dev-tasks";
 import { products } from "../db/schema/products";
 import { userStories } from "../db/schema/user-stories";
@@ -97,7 +200,7 @@ export class DevTaskRepository {
   async create(id: string, dto: CreateDevTaskDTO): Promise<void> {
     const db = await ensureDb();
     const now = new Date();
-    await db.insert(devTasks).values({
+    const values = {
       id,
       storyId: dto.story_id ?? null,
       productId: dto.product_id ?? null,
@@ -111,7 +214,27 @@ export class DevTaskRepository {
       tags: dto.tags ?? [],
       createdAt: now,
       updatedAt: now,
-    });
+    };
+    /**
+     * 依赖是跨产品引用：与迁移提交互斥（同一把 advisory lock），否则
+     * 「迁移事务重算闭包之后、提交之前」新建的跨空间依赖会让闭包校验失效。
+     * 无依赖时不存在边写入，不必取锁。
+     */
+    if ((dto.dependencies ?? []).length) {
+      await db.transaction(async (tx) => {
+        await lockClosureWrites(tx as never);
+        // 锁内重验（两侧都要查，只查依赖端会漏）：
+        //   ① 本任务自己的锚定（product_id / story→activity→product）必须仍在声明 scope；
+        //   ② 依赖的另一端也必须在声明 scope。
+        // 场景：迁移先提交 → 依赖仍在原空间通过，而本任务父产品已迁走，
+        // 于是写出一条跨空间边。只校验 ① 或只校验 ② 都挡不住它。
+        await assertTaskAnchorsInScope(tx as never, dto.story_id, dto.product_id, dto.workspace_id);
+        await assertDependenciesInScope(tx as never, dto.dependencies!, dto.workspace_id);
+        await tx.insert(devTasks).values(values);
+      });
+      return;
+    }
+    await db.insert(devTasks).values(values);
   }
 
   async update(id: string, dto: UpdateDevTaskDTO): Promise<void> {
@@ -131,6 +254,32 @@ export class DevTaskRepository {
     if (dto.product_id !== undefined) updateData.productId = dto.product_id;
     if (dto.module_id !== undefined) updateData.moduleId = dto.module_id;
 
+    if (dto.dependencies !== undefined) {
+      // 同 create：依赖边写入与迁移提交互斥，且锁内重验依赖/本任务归属
+      await db.transaction(async (tx) => {
+        await lockClosureWrites(tx as never);
+        await assertDependenciesInScope(
+          tx as never,
+          dto.dependencies as string[],
+          dto.workspace_id,
+        );
+        if (dto.workspace_id) {
+          // 库内既有锚定 + 本次要写成的新锚定，都要在锁内重查
+          const [row] = rowsOf(
+            await (tx as never as { execute: (q: unknown) => Promise<unknown> }).execute(sql`
+              SELECT story_id, product_id FROM dev_tasks WHERE id = ${id}`),
+          );
+          await assertTaskAnchorsInScope(
+            tx as never,
+            (dto.story_id !== undefined ? dto.story_id : (row?.story_id as string | null)) ?? null,
+            (dto.product_id !== undefined ? dto.product_id : (row?.product_id as string | null)) ?? null,
+            dto.workspace_id,
+          );
+        }
+        await tx.update(devTasks).set(updateData).where(eq(devTasks.id, id));
+      });
+      return;
+    }
     await db.update(devTasks).set(updateData).where(eq(devTasks.id, id));
   }
 
@@ -207,6 +356,10 @@ export class DevTaskRepository {
           : null,
         changedAt: now,
       });
+      // 证据 scope 投影（同事务）：claim 直接写 status_changes，绕过了
+      // StatusChangeRepository.create 的索引逻辑，故在此补齐——
+      // 漏写会让这条状态证据在按空间的历史查询里不可见（fail-closed 但属意外丢失）。
+      await indexStatusChangeScope(tx as never, eventId, "task", id);
       return true;
     });
   }

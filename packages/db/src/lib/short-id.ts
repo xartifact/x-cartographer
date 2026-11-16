@@ -37,6 +37,10 @@ export const ID_SPECS = {
       // （UPDATE products SET id 被 ON UPDATE 触发的即时 FK 校验阻断）
       { table: "system_modules", column: "product_id", kind: "column" },
       { table: "dev_tasks", column: "product_id", kind: "column" },
+      // 0012 产品关系两端外键（ON DELETE RESTRICT）——重写产品 ID 时必须同步，
+      // 否则 rename 事务会被即时 FK 校验阻断。
+      { table: "product_relationships", column: "consumer_product_id", kind: "column" },
+      { table: "product_relationships", column: "provider_product_id", kind: "column" },
     ],
   },
   userActivity: {
@@ -118,6 +122,36 @@ export const ID_SPECS = {
     prefix: "SC",
     sequence: "status_change_id_seq",
     table: "status_changes",
+    refs: [],
+  },
+  productRelationship: {
+    prefix: "REL",
+    sequence: "product_relationship_id_seq",
+    table: "product_relationships",
+    refs: [
+      { table: "product_relationship_events", column: "relationship_id", kind: "column" },
+    ],
+  },
+  workspace: {
+    prefix: "WS",
+    sequence: "workspace_id_seq",
+    table: "workspaces",
+    refs: [
+      { table: "products", column: "workspace_id", kind: "column" },
+      { table: "product_families", column: "workspace_id", kind: "column" },
+      { table: "evidence_scope_index", column: "workspace_id", kind: "column" },
+    ],
+  },
+  productFamily: {
+    prefix: "FAM",
+    sequence: "product_family_id_seq",
+    table: "product_families",
+    refs: [{ table: "products", column: "family_id", kind: "column" }],
+  },
+  productRelationshipEvent: {
+    prefix: "RELEV",
+    sequence: "product_relationship_event_id_seq",
+    table: "product_relationship_events",
     refs: [],
   },
 } as const;

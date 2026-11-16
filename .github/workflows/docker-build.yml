@@ -23,7 +23,47 @@ env:
   DEPLOY_DIR: /opt/xartifact/x-cartographer
 
 jobs:
+  # 质量门必须挡在构建与部署之前。
+  #
+  # 此前本流水线只有 build → deploy：代码不过类型检查/测试也会照常构建、拉镜像、
+  # 重启生产容器。CI 红仍然部署，等于把生产当成第一个测试环境。
+  # 复用 ci.yml 的同一条命令集合（不是另写一套），避免两处口径漂移。
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck (server / web / cli)
+        run: |
+          bunx tsc --noEmit -p apps/server/tsconfig.json
+          bunx tsc --noEmit -p apps/web/tsconfig.json
+          bunx tsc --noEmit -p apps/cli/tsconfig.json
+
+      - name: Lint
+        run: bun run lint
+
+      # server + cli + shared 行为测试（含 workspace 隔离与迁移闭包）
+      - name: Server, CLI and shared tests
+        run: bun run test
+
+      - name: Web unit tests
+        run: bun run --cwd apps/web test
+
+      - name: Web build
+        run: bun run --cwd apps/web build
+
   build:
+    needs: test
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -31,6 +71,8 @@ jobs:
       packages: write
     outputs:
       image_tag: ${{ steps.meta.outputs.tags }}
+      # digest 是部署侧的权威坐标（不可变）；tag 仅用于人读。
+      image_digest: ${{ steps.build-and-push.outputs.digest }}
 
     steps:
       - name: Checkout repository
@@ -76,11 +118,61 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             VITE_API_URL=
+            # 只传 Dockerfile 真正消费的 arg：它们进 OCI labels（部署侧据此校验 commit）。
+            # 不要加 APP_VERSION 之类——应用不读它，注入只会变成假承诺。
+            GIT_COMMIT_HASH=${{ github.sha }}
+            BUILD_REF=${{ github.ref_name }}
+            BUILD_REPO=${{ github.repository }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      # 记录**不可变**的镜像身份：digest 才是「这次构建的产物」的唯一定位符。
+      # 不能靠 tag 二次 inspect —— tag 是可变的，alpha 会被下一次构建覆盖。
+      - name: Write image manifest
+        env:
+          DIGEST: ${{ steps.build-and-push.outputs.digest }}
+        run: |
+          mkdir -p dist
+          jq -n \
+            --arg image "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}" \
+            --arg digest "$DIGEST" \
+            --arg sha "${{ github.sha }}" \
+            --arg ref "${{ github.ref_name }}" \
+            '{
+              image: $image,
+              digest: $digest,
+              ref: $ref,
+              commit: $sha
+            }' > dist/image-manifest.json
+          cat dist/image-manifest.json
+
+      - name: Upload image manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: image-manifest
+          path: dist/image-manifest.json
+          retention-days: 90
+
+      # Summary 里直接给出可复制的部署命令：没有 self-hosted runner 时，
+      # 操作者可以按 digest 手工部署，不必猜哪个 tag 对应本次 commit。
+      - name: Summarise deployment coordinates
+        run: |
+          {
+            echo "## Image coordinates"
+            echo ""
+            echo '```json'
+            cat dist/image-manifest.json
+            echo '```'
+            echo ""
+            echo "Deploy by digest (immutable):"
+            echo '```bash'
+            echo "IMAGE_REF='${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build-and-push.outputs.digest }}' docker compose up -d"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
   deploy:
-    needs: build
+    # test 是显式前置：CI 红时连镜像都不构建，更不会部署。
+    needs: [test, build]
     runs-on: self-hosted
     # 兜底超时：self-hosted job 排队无上限（GitHub 6h 默认超时只对托管 runner 生效），
     # 若 runner 离线会永久挂起。2026-09-09 曾因此积压 4 个 run。
@@ -89,73 +181,407 @@ jobs:
     if: github.event_name != 'pull_request' && !startsWith(github.ref, 'refs/tags/')
 
     steps:
+      # 部署要与本次 commit 的 compose 一致。
+      # 没有 checkout 时 `cd /opt && docker-compose up` 跑的是**服务器上的旧 compose**，
+      # 新引入的 ${IMAGE_REF} 在那里根本不存在 → digest 承诺静默失效，
+      # 而 CI 仍然显示成功。
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # cutover 紧前的最终一致性备份。
+      #
+      # 为什么不恢复 DB 就够：本次 schema 变更是**增量 additive**（新表/新列/新索引），
+      # 旧镜像对新 schema 兼容，回滚镜像即可。禁止自动 restore——那会用较旧的快照
+      # 覆盖掉备份点之后的新写入，是比"回滚"更大的数据损失。
+      #
+      # 只停 x-cartographer；数据库是外部共享 PG（其他应用在用），绝不停止。
+      # cutover 紧前的最终一致性备份（实现口径已由 t41 在生产实测确认，2026-11-16）。
+      #
+      # 三个关键事实（都经实测，不是我推断的）：
+      #   1. 连接串**不能**从 .env 读：compose 用 DB_* 变量拼 DATABASE_URL 注入容器，
+      #      .env 里不一定有那一行。改为从**运行中容器的 Config.Env** 取 DB_NAME/DB_USER
+      #      （只取标识，不含密码）。
+      #   2. 不该 pull 临时镜像：部署机已有 postgresql-db-1（postgres:18，pg_dump 18.1
+      #      与 server 同版本），且容器内 local socket 是 **trust 免密**。
+      #      app 镜像里**没有** pg_dump（实测 command -v pg_dump 不存在）。
+      #   3. 传 `-e PGURL=<含密码>` 会把完整连接串留在**宿主进程列表**（t41 实测 ps 可见）。
+      #      改用 socket + `-U/-d`，全程无密码参与。
+      #
+      # 为什么只备份、不恢复数据库：本次 schema 变更是 **additive**（新表/新列/新索引），
+      # 旧镜像兼容新 schema，回滚镜像即可。restore 较旧快照会丢掉备份点之后的新写入，
+      # 是比"回滚"更大的损失。**禁止自动清库 restore**。
+      #
+      # 只停 x-cartographer；共享 PG（6 个库）绝不停。
+      - name: Pre-cutover consistency backup
+        env:
+          DEPLOY_DIR: ${{ env.DEPLOY_DIR }}
+          # runner 受 systemd InaccessiblePaths=/home 限制：备份必须落在
+          # ReadWritePaths 内（/var/lib/github-actions），不能写 /home 或默认 /opt 之外。
+          BK_ROOT: /var/lib/github-actions/xcart-backups
+          DB_CONTAINER: postgresql-db-1
+        run: |
+          set -euo pipefail
+
+          APP="x-cartographer"
+          STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+          BK="${BK_ROOT}/${STAMP}-cutover"
+          log() { echo "[backup] $*"; }
+          fail() { echo "[backup] ✗ $*" >&2; exit 1; }
+
+          # ---- 0) 首次部署判定 ----
+          # 容器不存在 = 全新安装。此时**没有既有数据需要保护**，备份无意义。
+          # 用客观事实（容器是否存在）自动判定，而不是引入 IF_FIRST_DEPLOY 之类开关
+          # ——开关会被人误用来"跳过备份"，而容器状态不会骗人。
+          # 注意：首次部署仍要校验 DB_NAME 正确（防连错库），只是不 dump。
+          # 首次部署：容器不存在 = 全新安装，没有既有数据需要保护，直接跳过。
+          # 必须在读取 Config.Env **之前**判定：容器不存在时 `docker inspect
+          # --format '{{range .Config.Env}}'` 在 set -e 下会直接中止整个步骤。
+          if ! docker inspect "${APP}" >/dev/null 2>&1; then
+            mkdir -p "${BK_ROOT}"; chmod 700 "${BK_ROOT}"
+            printf 'first_deploy=true\nbackup=skipped\ncaptured_at=%s\n' "${STAMP}" \
+              > "${BK_ROOT}/latest.txt"
+            chmod 600 "${BK_ROOT}/latest.txt"
+            log "app 容器 ${APP} 不存在 → 首次部署，跳过备份（无既有数据）"
+            log "✓ 已记录 ${BK_ROOT}/latest.txt"
+            exit 0
+          fi
+
+          APP_ENV="$(docker inspect "${APP}" --format '{{range .Config.Env}}{{println .}}{{end}}')"
+          DB_NAME="$(printf '%s\n' "${APP_ENV}" | sed -n 's/^DB_NAME=//p' | head -1)"
+          DB_USER="$(printf '%s\n' "${APP_ENV}" | sed -n 's/^DB_USER=//p' | head -1)"
+
+          # 兜底：仅当 DB_* 缺失时解析 DATABASE_URL 的 path/username（仍不输出密码）
+          if [ -z "${DB_NAME}" ] || [ -z "${DB_USER}" ]; then
+            log "DB_NAME/DB_USER 缺失，回退解析 DATABASE_URL 的 db/user（不打印内容）"
+            DB_URL="$(printf '%s\n' "${APP_ENV}" | sed -n 's/^DATABASE_URL=//p' | head -1)"
+            [ -n "${DB_URL}" ] || fail "容器既无 DB_NAME 也无 DATABASE_URL；中止"
+            DB_NAME="$(printf '%s' "${DB_URL}" | sed -E 's#^[a-z]+://([^/]*/)?([^/?]+).*#\2#')"
+            DB_USER="$(printf '%s' "${DB_URL}" | sed -E 's#^[a-z]+://([^:@]+).*#\1#')"
+          fi
+          [ -n "${DB_NAME}" ] && [ -n "${DB_USER}" ] || fail "无法确定 dbname/role；中止"
+
+          # 防御：共享实例上有 6 个库，误 dump 别的库毫无意义且浪费。
+          case "${DB_NAME}" in
+            x_cartographer) : ;;
+            *) fail "dbname=${DB_NAME} 非预期（期望 x_cartographer）；中止以免备份错库" ;;
+          esac
+          log "target: container=${DB_CONTAINER} dbname=${DB_NAME} role=${DB_USER}"
+
+          # ---- 1) 恢复函数 + trap（必须在 stop 之前安装）----
+          restore_old_app() {
+            log "restoring old app..."
+            if [ -d "${DEPLOY_DIR}" ] \
+               && ( cd "${DEPLOY_DIR}" && docker compose up -d --no-recreate ); then
+              return 0
+            fi
+            log "compose up 失败或目录不存在，回退 docker start"
+            docker start "${APP}" && return 0
+            log "✗✗ 无法恢复 ${APP} —— 需人工介入"
+            return 1
+          }
+          trap 'rc=$?; if [ $rc -ne 0 ]; then log "backup failed (rc=$rc)"; restore_old_app || true; exit $rc; fi' EXIT
+
+          # ---- 2) 停 app（一致性快照点），共享 PG 不停 ----
+          log "stopping ${APP} (shared postgres stays up)"
+          docker stop "${APP}" >/dev/null
+          # 断言真的停了：restart: always 只对**非人为**退出生效，所以 stop 后
+          # 正常应为 exited。但若容器在 stop 期间被 OOM/外部 kill，可能被 always
+          # 重新拉起——那样我们会在"以为停着"时 dump 到运行中的数据。
+          APP_STATE="$(docker inspect "${APP}" --format '{{.State.Status}}')"
+          [ "${APP_STATE}" = "exited" ] \
+            || fail "stop 后状态为 ${APP_STATE}（非 exited）；中止以免 dump 到运行中数据"
+
+          # ---- 3) socket 直连 dump（容器内 trust 免密，与 server 同版本）----
+          mkdir -p "${BK}"; chmod 700 "${BK}"
+          DUMP="${BK}/x_cartographer-cutover.dump"
+
+          log "pg_dump via local socket in ${DB_CONTAINER}"
+          # -Fc 已是压缩格式：不再套 gzip（双重压缩只省 8%，却让恢复多一层，
+          # 且 pg_restore -l 无法直接对 .gz 做 TOC 校验）。
+          docker exec "${DB_CONTAINER}" pg_dump \
+              -U "${DB_USER}" -d "${DB_NAME}" \
+              --no-owner --no-privileges -Fc \
+            > "${DUMP}"
+          chmod 600 "${DUMP}"
+
+          # ---- 4) 三重自检 ----
+          [ -s "${DUMP}" ] || fail "dump 为空"
+          SIZE="$(wc -c < "${DUMP}")"
+
+          # 4a) custom 格式结构完整 + 关键表存在
+          docker exec -i "${DB_CONTAINER}" pg_restore -l < "${DUMP}" > "${BK}/toc.txt" 2>/dev/null \
+            || fail "pg_restore -l 失败：dump 结构不完整"
+          grep -q 'TABLE DATA public products' "${BK}/toc.txt" \
+            || fail "dump 缺 products 表数据"
+          TOC_TABLES="$(grep -c 'TABLE DATA' "${BK}/toc.txt" || true)"
+          log "TOC TABLE DATA entries: ${TOC_TABLES}"
+
+          # 4b) 恢复演练（临时库）——最强判据，不通过则不得继续 cutover
+          VERIFY="x_cartographer_verify_$(date +%s)"
+          log "restore drill → ${VERIFY}"
+          docker exec "${DB_CONTAINER}" psql -U "${DB_USER}" -d postgres -q -c "CREATE DATABASE ${VERIFY}"
+          DRILL_OK=0
+          if docker exec -i "${DB_CONTAINER}" pg_restore -U "${DB_USER}" -d "${VERIFY}" \
+                --no-owner --no-privileges < "${DUMP}" 2>"${BK}/restore.err"; then
+            ROWCHECK="$(docker exec "${DB_CONTAINER}" psql -U "${DB_USER}" -d "${VERIFY}" -tAc \
+              "select (select count(*) from products)||'/'||(select count(*) from user_stories)
+                    ||'/'||(select count(*) from user_stories where activity_id is not null)
+                    ||'/'||(select count(*) from dev_tasks)" 2>/dev/null || echo QUERY_FAILED)"
+            log "drill_counts(products/stories/stories_with_activity/dev_tasks) = ${ROWCHECK}"
+            S="$(printf '%s' "${ROWCHECK}" | cut -d/ -f2)"
+            A="$(printf '%s' "${ROWCHECK}" | cut -d/ -f3)"
+            # 判据：stories 全部有 activity_id（零孤儿）且非空
+            if [ -n "${S}" ] && [ "${S}" != "0" ] && [ "${S}" = "${A}" ]; then DRILL_OK=1; fi
+          fi
+          docker exec "${DB_CONTAINER}" psql -U "${DB_USER}" -d postgres -q \
+            -c "DROP DATABASE IF EXISTS ${VERIFY}" || true
+          if [ "${DRILL_OK}" != "1" ]; then
+            head -20 "${BK}/restore.err" 2>/dev/null || true
+            fail "恢复演练失败或不满足 stories_with_activity == stories"
+          fi
+          log "✓ restore drill passed (${ROWCHECK})"
+
+          # 4c) 校验和与元数据（可审计、可回滚定位）
+          sha256sum "${DUMP}" > "${BK}/SHA256SUMS"
+          {
+            echo "captured_at=${STAMP}"
+            echo "db_container=${DB_CONTAINER}"
+            echo "dbname=${DB_NAME}"
+            echo "role=${DB_USER}"
+            echo "dump_bytes=${SIZE}"
+            echo "dump_path=${DUMP}"
+            echo "toc_table_data_count=${TOC_TABLES}"
+            echo "drill_counts=${ROWCHECK}"
+          } >> "${BK}/SHA256SUMS"
+          chmod 600 "${BK}/SHA256SUMS" "${BK}/toc.txt"
+          mkdir -p "${BK_ROOT}"; chmod 700 "${BK_ROOT}"
+          echo "${BK}" > "${BK_ROOT}/latest.txt"
+          chmod 600 "${BK_ROOT}/latest.txt"
+
+          # ---- 5) 成功：解除 trap，app 保持停止交由 deploy 启动新镜像 ----
+          trap - EXIT
+          log "✓ backup OK: ${DUMP} (${SIZE} bytes)"
+          cat "${BK}/SHA256SUMS"
+
       - name: Deploy to server
         env:
-          # main/develop 部署 latest；其他分支（feat/**, fix/**, ci/**）部署 alpha
-          IMAGE_TAG: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop') && 'latest' || 'alpha' }}
+          IMAGE_DIGEST: ${{ needs.build.outputs.image_digest }}
+          EXPECTED_COMMIT: ${{ github.sha }}
+          DEPLOY_DIR: ${{ env.DEPLOY_DIR }}
         run: |
-          cd ${{ env.DEPLOY_DIR }}
+          set -euo pipefail
 
-          echo "Pulling image tag: $IMAGE_TAG"
-          docker pull ghcr.io/${{ github.repository }}:$IMAGE_TAG
+          # 备份步骤已 stop x-cartographer。从这里开始，**任何**失败都必须把旧容器
+          # 拉起来——否则 CI 报错的同时生产是停的。这个 trap 必须在所有检查之前安装。
+          # 恢复策略（关键：不能保留坏的**新**容器）。
+          #
+          # `up -d --no-recreate` 会**复用已存在的容器**——如果新容器已经起来但
+          # readiness 503，那条命令等于什么都不做，坏的容器继续跑。必须
+          # `--force-recreate` 并且把镜像精确指回**记录的旧 image ID**。
+          #
+          # 优先用旧 compose 文件（备份的），用 `-f` 显式指定；旧 compose 里若
+          # 写的是 IMAGE_TAG，则通过环境变量把 IMAGE_REF 覆盖成旧 image ID
+          # （IMAGE_REF 优先于 IMAGE_TAG，见 compose）。
+          #
+          # 备份阶段尚未替换容器之前失败时，容器只是被 stop 了，`start` 即可。
+          APP_RESTORED=0
+          PREV_IMAGE_ID=""
+          PREV_DIGEST=""
+          PREV_COMPOSE=""
+          DEPLOY_STARTED=0
 
+          ensure_app_up() {
+            local code=$?
+            [ "${code}" -eq 0 ] && return 0
+            [ "${APP_RESTORED}" -eq 1 ] && return 0
+            echo "✗ 部署失败（exit ${code}）；恢复到旧镜像（不保留坏的新容器）" >&2
 
-          # 迁移由容器入口自动执行（apps/server/src/entrypoint.ts）：
-          #   先迁移（幂等），成功才启动网关；失败则容器退出由 restart: always 重试。
-          echo "Starting services..."
-          docker-compose up -d
+            # 情况 A：还没动过容器（备份后到 up -d 之前失败）——容器只是 stopped。
+            if [ "${DEPLOY_STARTED}" -eq 0 ]; then
+              docker start x-cartographer >&2 \
+                || echo "✗ start 旧容器失败；人工介入（见 rollback-*.txt）" >&2
+              return "${code}"
+            fi
+
+            # 情况 B：新容器已替换——强制重建回旧镜像。
+            if [ -z "${PREV_IMAGE_ID}" ] || [ "${PREV_IMAGE_ID}" = "none" ]; then
+              echo "✗ 没有记录到旧 image ID，无法精确回滚；人工介入" >&2
+              echo "    参考：${PRIVATE_DIR}/rollback-${STAMP}.txt" >&2
+              return "${code}"
+            fi
+
+            # 回滚必须**精确**指定旧镜像，不能依赖 compose 文件是否支持 IMAGE_REF。
+            #
+            # 生产旧 compose 来自更早的 commit（db21 时代），只有
+            # `image: …:${IMAGE_TAG:-latest}` —— **不读取 IMAGE_REF**。
+            # 若只传 IMAGE_REF=旧ID，旧 compose 会忽略它，仍按 IMAGE_TAG 起 alpha，
+            # 而 alpha 可能已经被本次构建覆盖成**新的坏镜像** → 回滚静默失效。
+            #
+            # 因此生成一个 override YAML，直接写死 services.x-cartographer.image，
+            # 用第二个 -f 覆盖（compose 后指定的文件优先）。这样与 compose 版本解耦：
+            # 无论旧 compose 用 IMAGE_TAG 还是 IMAGE_REF，最终 image 都是旧 image ID。
+            local cf="${PREV_COMPOSE:-${DEPLOY_DIR}/docker-compose.yml}"
+            [ -f "${cf}" ] || cf="${DEPLOY_DIR}/docker-compose.yml"
+            local override="${PRIVATE_DIR}/rollback-override-${STAMP}.yml"
+            {
+              echo "services:"
+              echo "  x-cartographer:"
+              echo "    image: \"${PREV_IMAGE_ID}\""
+            } > "${override}"
+            chmod 600 "${override}"
+            echo "   rollback via ${cf} + override image=${PREV_IMAGE_ID}" >&2
+
+            if docker-compose -f "${cf}" -f "${override}" \
+                 --project-directory "${DEPLOY_DIR}" up -d --force-recreate --no-deps x-cartographer; then
+              # 回滚后同样校验**运行容器**真的是旧镜像（不能只看命令成功）。
+              local rb_id
+              rb_id="$(docker inspect x-cartographer --format '{{.Image}}' 2>/dev/null || true)"
+              if [ "${rb_id}" = "${PREV_IMAGE_ID}" ]; then
+                echo "✓ 已回滚并确认运行容器为旧镜像 ${PREV_IMAGE_ID}" >&2
+              else
+                echo "✗ 回滚后运行容器镜像 (${rb_id}) != 旧镜像 (${PREV_IMAGE_ID})" >&2
+                echo "   人工介入（见 rollback-*.txt）" >&2
+              fi
+            else
+              echo "✗ compose 回滚失败，尝试 docker start" >&2
+              docker start x-cartographer >&2 \
+                || echo "✗✗ 回滚失败；人工介入（见 rollback-*.txt）" >&2
+            fi
+            return "${code}"
+          }
+          trap ensure_app_up EXIT
+
+          if [ -z "${IMAGE_DIGEST}" ]; then
+            echo "✗ 没有得到本次构建的 digest —— 拒绝按可变 tag 部署（会跑错镜像）"
+            exit 1
+          fi
+          IMAGE_REF="ghcr.io/${{ github.repository }}@${IMAGE_DIGEST}"
+
+          # ---- 1) 校验镜像身份（只用镜像自身事实，不依赖应用端点）----
+          echo "Pulling by digest: ${IMAGE_REF}"
+          docker pull "${IMAGE_REF}"
+
+          # OCI 标准 label 是镜像里唯一可验证的构建来源。
+          # 为空必须失败：那说明镜像没标注 revision，无法证明它与本次 commit 的关系。
+          IMAGE_REVISION="$(docker image inspect "${IMAGE_REF}" \
+            --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' 2>/dev/null || true)"
+          if [ -z "${IMAGE_REVISION}" ]; then
+            echo "✗ 镜像缺少 org.opencontainers.image.revision —— 无法证明它由本次 commit 构建"
+            exit 1
+          fi
+          if [ "${IMAGE_REVISION}" != "${EXPECTED_COMMIT}" ]; then
+            echo "✗ 镜像 revision (${IMAGE_REVISION}) 与本次 commit (${EXPECTED_COMMIT}) 不一致"
+            exit 1
+          fi
+          echo "✓ Image revision matches commit: ${IMAGE_REVISION}"
+
+          # ---- 2) 同步本次 commit 的 compose 到部署目录，保留 .env ----
+          mkdir -p "${DEPLOY_DIR}"
+          cd "${DEPLOY_DIR}"
+
+          STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+          PRIVATE_DIR="${DEPLOY_DIR}/.deploy-history"
+          mkdir -p "${PRIVATE_DIR}"
+          chmod 700 "${PRIVATE_DIR}"
+
+          # 记录旧 compose 与本容器当前镜像的**精确 ID**（回滚要靠它，不能靠可变 tag）。
+          if [ -f docker-compose.yml ]; then
+            cp -p docker-compose.yml "${PRIVATE_DIR}/docker-compose.${STAMP}.yml"
+            PREV_COMPOSE="${PRIVATE_DIR}/docker-compose.${STAMP}.yml"
+          fi
+          # 本容器当前跑的镜像：.Image 是本地 image ID（sha256:...），.Config.Image 是引用。
+          PREV_IMAGE_ID="$(docker inspect x-cartographer --format '{{.Image}}' 2>/dev/null || true)"
+          PREV_IMAGE_REF="$(docker inspect x-cartographer --format '{{.Config.Image}}' 2>/dev/null || true)"
+
+          # .env 是运维私有配置（DB 口令），**绝不**被仓库版本覆盖。
+          if [ ! -f .env ]; then
+            echo "✗ ${DEPLOY_DIR}/.env 不存在 —— 拒绝在没有 DB 配置的情况下部署"
+            exit 1
+          fi
+
+          # compose 来自本次 checkout（$GITHUB_WORKSPACE），这是 digest 能被读取的前提。
+          cp "${GITHUB_WORKSPACE}/docker-compose.yml" "${DEPLOY_DIR}/docker-compose.yml.new"
+          mv "${DEPLOY_DIR}/docker-compose.yml.new" "${DEPLOY_DIR}/docker-compose.yml"
+
+          # 回滚记录（additive schema：回滚镜像即可，无需恢复 DB）。
+          printf 'previous_image_ref=%s\nprevious_image_id=%s\nprevious_compose=%s\nstamp=%s\n' \
+            "${PREV_IMAGE_REF:-none}" "${PREV_IMAGE_ID:-none}" "${PREV_COMPOSE:-none}" "${STAMP}" \
+            > "${PRIVATE_DIR}/rollback-${STAMP}.txt"
+          chmod 600 "${PRIVATE_DIR}/rollback-${STAMP}.txt"
+
+          # ---- 3) 用本次 checkout 的 compose 启动，IMAGE_REF 指向 digest ----
+          # -f 显式指向部署目录里的 compose（刚同步过），--project-directory 保证
+          # 相对路径（如 .env）按部署目录解析。
+          COMPOSE_ARGS="-f ${DEPLOY_DIR}/docker-compose.yml --project-directory ${DEPLOY_DIR}"
+          DEPLOY_STARTED=1
+          IMAGE_REF="${IMAGE_REF}" docker-compose ${COMPOSE_ARGS} up -d
+
+          # ---- 3b) 启动后校验**运行容器**的真实身份（镜像 + OCI revision）----
+          # 只校验 pull 下来的镜像不够：compose 可能因 tag 解析、本地缓存等原因
+          # 起了别的镜像。必须以运行中的容器为准。
+          RUNNING_IMAGE_ID="$(docker inspect x-cartographer --format '{{.Image}}' 2>/dev/null || true)"
+          EXPECTED_IMAGE_ID="$(docker image inspect "${IMAGE_REF}" --format '{{.Id}}' 2>/dev/null || true)"
+          if [ -z "${RUNNING_IMAGE_ID}" ] || [ "${RUNNING_IMAGE_ID}" != "${EXPECTED_IMAGE_ID}" ]; then
+            echo "✗ 运行容器镜像 (${RUNNING_IMAGE_ID}) != 期望 (${EXPECTED_IMAGE_ID})"
+            exit 1
+          fi
+          echo "✓ Running container image matches IMAGE_REF (${RUNNING_IMAGE_ID})"
+
+          RUNNING_REVISION="$(docker inspect x-cartographer \
+            --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' 2>/dev/null || true)"
+          if [ "${RUNNING_REVISION}" != "${EXPECTED_COMMIT}" ]; then
+            echo "✗ 运行容器 OCI revision (${RUNNING_REVISION}) != commit (${EXPECTED_COMMIT})"
+            exit 1
+          fi
+          echo "✓ Running container revision matches commit (${RUNNING_REVISION})"
 
           echo "Waiting for service to be ready..."
           MAX_RETRIES=30
           RETRY_COUNT=0
 
-          while [ $RETRY_COUNT -lt $MAX_RETRIES ]; do
-            CONTAINER_STATUS=$(docker inspect --format='{{.State.Status}}' x-cartographer 2>/dev/null || echo "unknown")
-            if [ "$CONTAINER_STATUS" = "exited" ] || [ "$CONTAINER_STATUS" = "dead" ]; then
-              echo "✗ Container has stopped (status: $CONTAINER_STATUS)"
-              echo "Container logs:"
-              docker-compose logs x-cartographer
+          while [ "${RETRY_COUNT}" -lt "${MAX_RETRIES}" ]; do
+            CONTAINER_STATUS="$(docker inspect --format='{{.State.Status}}' x-cartographer 2>/dev/null || echo unknown)"
+            if [ "${CONTAINER_STATUS}" = "exited" ] || [ "${CONTAINER_STATUS}" = "dead" ]; then
+              echo "✗ Container has stopped (status: ${CONTAINER_STATUS})"
+              docker-compose ${COMPOSE_ARGS} logs x-cartographer
               exit 1
             fi
 
-            # 就绪探针（非 liveness）：校验 DB 可达 + schema 与当前代码一致。
-            # 2026-09-15 事故：新代码部署但库未迁移，老 /health 硬编码 200 使该状态被误判成功，
-            # 结果是"部署通过、全站 API 500"。就绪探针让这类半迁移状态在部署阶段即失败。
-            READY_RESP=$(docker exec x-cartographer bun -e "fetch('http://localhost:8787/health/ready').then(async r=>console.log(r.status + ' ' + (await r.text()).slice(0,300))).catch(()=>console.log('0 unreachable'))" 2>/dev/null || echo "0 exec-failed")
-            HTTP_CODE=$(echo "$READY_RESP" | cut -d' ' -f1)
+            # 就绪探针：DB 可达 + schema 与代码一致 + 数据可用（产品已归属）。
+            READY_RESP="$(docker exec x-cartographer bun -e \
+              "fetch('http://localhost:8787/health/ready').then(async r=>console.log(r.status + ' ' + (await r.text()).slice(0,300))).catch(()=>console.log('0 unreachable'))" \
+              2>/dev/null || echo '0 exec-failed')"
+            HTTP_CODE="${READY_RESP%% *}"
 
-            if [ "$HTTP_CODE" = "200" ]; then
-              echo "✓ Service is ready (HTTP 200, schema verified)"
+            if [ "${HTTP_CODE}" = "200" ]; then
+              echo "✓ Service is ready (HTTP 200, schema + data verified)"
               break
             fi
 
-            # 就绪失败但进程存活 = schema/DB 问题，直接暴露详情终止，不必耗尽重试
-            if [ "$HTTP_CODE" = "503" ]; then
-              echo "✗ Service is NOT ready (HTTP 503): $READY_RESP"
-              echo "  提示：多为数据库未迁移。执行 bun scripts/run-migrate-story-map.ts"
-              docker-compose logs --tail=50 x-cartographer
+            if [ "${HTTP_CODE}" = "503" ]; then
+              echo "✗ Service is NOT ready (HTTP 503): ${READY_RESP}"
+              echo "  提示：多为数据未就绪。容器入口已自动执行幂等 migrate-schema 与 migrate-workspaces；"
+              echo "        若仍失败，看上面的 data_issues 字段定位（active 空间不足 / 产品未归属）。"
+              docker-compose ${COMPOSE_ARGS} logs --tail=50 x-cartographer
               exit 1
             fi
 
             RETRY_COUNT=$((RETRY_COUNT + 1))
-            if [ $RETRY_COUNT -eq $MAX_RETRIES ]; then
-              echo "✗ Health check timeout after $MAX_RETRIES attempts (150s)"
-              echo "Container logs:"
-              docker-compose logs --tail=50 x-cartographer
+            if [ "${RETRY_COUNT}" -eq "${MAX_RETRIES}" ]; then
+              echo "✗ Health check timeout after ${MAX_RETRIES} attempts"
+              docker-compose ${COMPOSE_ARGS} logs --tail=50 x-cartographer
               exit 1
             fi
 
-            echo "  Attempt $RETRY_COUNT/$MAX_RETRIES (HTTP: $HTTP_CODE), retrying in 5s..."
+            echo "  Attempt ${RETRY_COUNT}/${MAX_RETRIES} (HTTP: ${HTTP_CODE}), retrying in 5s..."
             sleep 5
           done
 
-          echo ""
-          echo "Container status:"
-          docker-compose ps
-
-          echo ""
-          echo "Cleaning up old images..."
-          docker image prune -f
+          docker-compose ${COMPOSE_ARGS} ps
+          APP_RESTORED=1
+          echo "✓ Deployed ${IMAGE_REF} (commit ${EXPECTED_COMMIT})"
+          # 不 prune：旧镜像与旧 compose 是回滚点。磁盘压力交给独立的清理任务，
+          # 不能在这里把「刚被替换掉的镜像」顺手删掉。
 
   notify:
     needs: [build, deploy]

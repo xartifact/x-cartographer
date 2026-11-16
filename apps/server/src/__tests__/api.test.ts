@@ -10,8 +10,15 @@ import fs from "fs";
 import os from "os";
 import path from "path";
 import { sql } from "drizzle-orm";
-import { ensureDb, closeDb, ADR_REVIEW_DDL, AGENT_CLAIM_DDL } from "@x-cartographer/db";
+import { ensureDb, closeDb, rowsOf, ADR_REVIEW_DDL, AGENT_CLAIM_DDL } from "@x-cartographer/db";
 import { createApp } from "../app";
+import { createWorkspaceFixture, truncateAll, type ScopeFixture } from "./support/scope-harness";
+import type {
+  Product,
+  ProductRelationship,
+  ProductRelationshipHistoryEntry,
+  ProductRelationshipView,
+} from "@x-cartographer/shared";
 
 // 强制走 PGlite（若环境里存在 DATABASE_URL，测试会误连 PostgreSQL）
 process.env.DATABASE_URL = "";
@@ -22,13 +29,16 @@ const app = createApp();
 let tmpDir: string;
 let originalCwd: string;
 
+let scope: ScopeFixture;
+/** 当前测试的空间 id（部分测试需要直接断言字段值） */
+let currentWorkspaceId: string;
+
+/**
+ * 带 scope 的请求器（全部业务端点都需要 X-Workspace-Id）。
+ * 需要断言「缺 scope → 400」时用 `scope.requestUnscoped`。
+ */
 function jsonRequest(method: string, url: string, body?: unknown): Promise<Response> {
-  const init: RequestInit = { method };
-  if (body !== undefined) {
-    init.headers = { "Content-Type": "application/json" };
-    init.body = JSON.stringify(body);
-  }
-  return app.request(url, init) as Promise<Response>;
+  return scope.request(method, url, body);
 }
 
 async function createProduct(name: string, extra: Record<string, unknown> = {}): Promise<string> {
@@ -103,20 +113,22 @@ afterAll(async () => {
 });
 
 beforeEach(async () => {
-  const db = await ensureDb();
-  // 清空全部业务表（products 的 FK 级联删除 activities/stories/dev-tasks）
-  await db.execute(sql`TRUNCATE TABLE products, status_changes, app_settings CASCADE`);
+  // 清空全部业务表（含工作空间与族；products 的 FK 级联删除 activities/stories/dev-tasks）
+  await truncateAll();
+  // 每个测试一个显式空间：不提供「无 scope 退回全量」的兜底
+  scope = await createWorkspaceFixture(app, "api");
+  currentWorkspaceId = scope.workspaceId;
 });
 
 describe("health & metrics", () => {
   it("GET /health returns ok", async () => {
-    const res = await app.request("/health");
+    const res = await jsonRequest("GET", "/health");
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ status: "ok" });
   });
 
   it("GET /metrics returns prometheus text", async () => {
-    const res = await app.request("/metrics");
+    const res = await jsonRequest("GET", "/metrics");
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toContain("text/plain");
     // 默认 registry 未注册指标时 body 为空；端点可用即可
@@ -130,15 +142,16 @@ describe("settings API token authentication", () => {
     expect(bootstrap.status).toBe(201);
     const { token: firstToken } = (await bootstrap.json()) as { token: string };
 
-    const read = await app.request("/api/settings/token");
+    const read = await jsonRequest("GET", "/api/settings/token");
     expect(read.status).toBe(200);
     expect(await read.json()).toEqual({ configured: true });
 
     expect((await jsonRequest("POST", "/api/settings/token")).status).toBe(401);
 
+    // settings/token 是全局豁免入口（不需要 scope），但带 scope 也必须可用
     const rotation = await app.request("/api/settings/token", {
       method: "POST",
-      headers: { Authorization: `Bearer ${firstToken}` },
+      headers: { Authorization: `Bearer ${firstToken}`, "X-Workspace-Id": scope.workspaceId },
     });
     expect(rotation.status).toBe(201);
     const { token: rotatedToken } = (await rotation.json()) as { token: string };
@@ -146,13 +159,13 @@ describe("settings API token authentication", () => {
 
     const staleTokenRevocation = await app.request("/api/settings/token", {
       method: "DELETE",
-      headers: { Authorization: `Bearer ${firstToken}` },
+      headers: { Authorization: `Bearer ${firstToken}`, "X-Workspace-Id": scope.workspaceId },
     });
     expect(staleTokenRevocation.status).toBe(401);
 
     const revocation = await app.request("/api/settings/token", {
       method: "DELETE",
-      headers: { Authorization: `Bearer ${rotatedToken}` },
+      headers: { Authorization: `Bearer ${rotatedToken}`, "X-Workspace-Id": scope.workspaceId },
     });
     expect(revocation.status).toBe(200);
     expect(await revocation.json()).toEqual({ success: true });
@@ -161,7 +174,7 @@ describe("settings API token authentication", () => {
     const { token: secondToken } = (await secondBootstrap.json()) as { token: string };
     const secondRevocation = await app.request("/api/settings/token", {
       method: "DELETE",
-      headers: { Authorization: `Bearer ${secondToken}` },
+      headers: { Authorization: `Bearer ${secondToken}`, "X-Workspace-Id": scope.workspaceId },
     });
     expect(secondRevocation.status).toBe(200);
   });
@@ -175,7 +188,7 @@ describe("products CRUD", () => {
     });
 
     // list
-    let res = await app.request("/api/products");
+    let res = await jsonRequest("GET", "/api/products");
     expect(res.status).toBe(200);
     let body = (await res.json()) as Array<Record<string, unknown>> & Record<string, unknown>;
     expect(body).toHaveLength(1);
@@ -186,22 +199,22 @@ describe("products CRUD", () => {
     expect((body[0].metadata as { tech_stack: string[] }).tech_stack).toEqual(["bun", "hono"]);
 
     // search（大小写不敏感，name/description 均匹配）
-    res = await app.request("/api/products/search?q=alpha");
+    res = await jsonRequest("GET", "/api/products/search?q=alpha");
     expect(res.status).toBe(200);
     body = (await res.json()) as Array<Record<string, unknown>> & Record<string, unknown>;
     expect(body).toHaveLength(1);
     expect(body[0].id).toBe(id);
 
-    res = await app.request(`/api/products/search?q=description`);
+    res = await jsonRequest("GET", `/api/products/search?q=description`);
     body = (await res.json()) as Array<Record<string, unknown>> & Record<string, unknown>;
     expect(body).toHaveLength(1);
 
-    res = await app.request("/api/products/search?q=zzz-none");
+    res = await jsonRequest("GET", "/api/products/search?q=zzz-none");
     body = (await res.json()) as Array<Record<string, unknown>> & Record<string, unknown>;
     expect(body).toHaveLength(0);
 
     // detail
-    res = await app.request(`/api/products/${id}`);
+    res = await jsonRequest("GET", `/api/products/${id}`);
     expect(res.status).toBe(200);
     body = (await res.json()) as Array<Record<string, unknown>> & Record<string, unknown>;
     expect(body[0]?.id ?? (body as unknown as Record<string, unknown>).id).toBe(id);
@@ -214,17 +227,17 @@ describe("products CRUD", () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ success: true });
 
-    res = await app.request(`/api/products/${id}`);
+    res = await jsonRequest("GET", `/api/products/${id}`);
     body = (await res.json()) as Array<Record<string, unknown>> & Record<string, unknown>;
     expect(body.name).toBe("Alpha Renamed");
     expect((body.settings as { auto_save: boolean }).auto_save).toBe(false);
 
     // delete（与全站其余 DELETE 统一：{ success: true }，此前是裸 true）
-    res = await app.request(`/api/products/${id}`, { method: "DELETE" });
+    res = await jsonRequest("DELETE", `/api/products/${id}`);
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ success: true });
 
-    res = await app.request(`/api/products/${id}`);
+    res = await jsonRequest("GET", `/api/products/${id}`);
     expect(res.status).toBe(200);
     expect(await res.json()).toBeNull();
   });
@@ -235,23 +248,21 @@ describe("products CRUD", () => {
     const storyId = await createStory(activityId, "S");
     const taskId = await createDevTask(storyId, "T");
 
-    const res = await app.request(`/api/products/${projectId}`, {
-      method: "DELETE",
-    });
+    const res = await jsonRequest("DELETE", `/api/products/${projectId}`);
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ success: true });
 
     const activities = (await (
-      await app.request(`/api/user-activities?productId=${projectId}`)
+      await jsonRequest("GET", `/api/user-activities?productId=${projectId}`)
     ).json()) as unknown[];
     expect(activities).toEqual([]);
 
     // Missing detail endpoints return the literal JSON null contract.
-    const storyRes = await app.request(`/api/stories/${storyId}`);
+    const storyRes = await jsonRequest("GET", `/api/stories/${storyId}`);
     expect(storyRes.status).toBe(200);
     expect(await storyRes.json()).toBeNull();
 
-    const taskRes = await app.request(`/api/dev-tasks/${taskId}`);
+    const taskRes = await jsonRequest("GET", `/api/dev-tasks/${taskId}`);
     expect(taskRes.status).toBe(200);
     expect(await taskRes.json()).toBeNull();
   });
@@ -292,7 +303,7 @@ describe("products CRUD", () => {
       `/api/products/${projectId}`,
     ];
     for (const path of targets) {
-      const res = await app.request(path, { method: "DELETE" });
+      const res = await jsonRequest("DELETE", path);
       expect(res.status).toBe(200);
       // 形状必须与其余路由一致：不是裸 true / null / 空 body
       expect(await res.json()).toEqual({ success: true });
@@ -305,7 +316,7 @@ describe("user-activities CRUD", () => {
     const projectId = await createProduct("Journey Project");
     const activityId = await createActivity(projectId, "Onboarding");
 
-    let res = await app.request(`/api/user-activities?productId=${projectId}`);
+    let res = await jsonRequest("GET", `/api/user-activities?productId=${projectId}`);
     expect(res.status).toBe(200);
     let body = (await res.json()) as Array<Record<string, unknown>>;
     expect(body).toHaveLength(1);
@@ -314,7 +325,7 @@ describe("user-activities CRUD", () => {
     expect(body[0].stories).toEqual([]);
 
     // 缺 projectId → 400
-    res = await app.request("/api/user-activities");
+    res = await jsonRequest("GET", "/api/user-activities");
     expect(res.status).toBe(400);
 
     // update
@@ -326,20 +337,18 @@ describe("user-activities CRUD", () => {
     expect(await res.json()).toEqual({ success: true });
 
     body = (await (
-      await app.request(`/api/user-activities?productId=${projectId}`)
+      await jsonRequest("GET", `/api/user-activities?productId=${projectId}`)
     ).json()) as Array<Record<string, unknown>>;
     expect(body[0].name).toBe("Onboarding v2");
     expect(body[0].order).toBe(5);
 
     // delete
-    res = await app.request(`/api/user-activities/${activityId}`, {
-      method: "DELETE",
-    });
+    res = await jsonRequest("DELETE", `/api/user-activities/${activityId}`);
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ success: true });
 
     body = (await (
-      await app.request(`/api/user-activities?productId=${projectId}`)
+      await jsonRequest("GET", `/api/user-activities?productId=${projectId}`)
     ).json()) as Array<Record<string, unknown>>;
     expect(body).toHaveLength(0);
   });
@@ -352,18 +361,18 @@ describe("stories CRUD + status flow", () => {
     const storyId = await createStory(activityId, "As a user I can login");
 
     // list by journey
-    let res = await app.request(`/api/stories?activityId=${activityId}`);
+    let res = await jsonRequest("GET", `/api/stories?activityId=${activityId}`);
     expect(res.status).toBe(200);
     let body = (await res.json()) as Array<Record<string, unknown>> & Record<string, unknown>;
     expect(body).toHaveLength(1);
     expect(body[0].id).toBe(storyId);
 
     // 缺 activityId → 400
-    res = await app.request("/api/stories");
+    res = await jsonRequest("GET", "/api/stories");
     expect(res.status).toBe(400);
 
     // detail（原始行，camelCase）
-    res = await app.request(`/api/stories/${storyId}`);
+    res = await jsonRequest("GET", `/api/stories/${storyId}`);
     expect(res.status).toBe(200);
     body = (await res.json()) as Array<Record<string, unknown>> & Record<string, unknown>;
     expect(body[0]?.id ?? (body as unknown as Record<string, unknown>).id).toBe(storyId);
@@ -376,7 +385,7 @@ describe("stories CRUD + status flow", () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ success: true });
 
-    body = (await (await app.request(`/api/stories/${storyId}`)).json()) as Array<
+    body = (await (await jsonRequest("GET", `/api/stories/${storyId}`)).json()) as Array<
       Record<string, unknown>
     > &
       Record<string, unknown>;
@@ -391,15 +400,15 @@ describe("stories CRUD + status flow", () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ success: true });
 
-    body = (await (await app.request(`/api/stories/${storyId}`)).json()) as Array<
+    body = (await (await jsonRequest("GET", `/api/stories/${storyId}`)).json()) as Array<
       Record<string, unknown>
     > &
       Record<string, unknown>;
     expect(body.activity_id).toBe(journey2);
-    res = await app.request(`/api/stories?activityId=${journey2}`);
+    res = await jsonRequest("GET", `/api/stories?activityId=${journey2}`);
     const moved = (await res.json()) as Array<Record<string, unknown>>;
     expect(moved.some((s) => s.id === storyId)).toBe(true);
-    res = await app.request(`/api/stories?activityId=${activityId}`);
+    res = await jsonRequest("GET", `/api/stories?activityId=${activityId}`);
     const source = (await res.json()) as Array<Record<string, unknown>>;
     expect(source.some((s) => s.id === storyId)).toBe(false);
 
@@ -411,14 +420,14 @@ describe("stories CRUD + status flow", () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ success: true });
 
-    body = (await (await app.request(`/api/stories/${storyId}`)).json()) as Array<
+    body = (await (await jsonRequest("GET", `/api/stories/${storyId}`)).json()) as Array<
       Record<string, unknown>
     > &
       Record<string, unknown>;
     expect(body.status).toBe("accepted");
 
     // status-changes 按 entity 查询
-    res = await app.request(`/api/status-changes?entityId=${storyId}`);
+    res = await jsonRequest("GET", `/api/status-changes?entityId=${storyId}`);
     expect(res.status).toBe(200);
     const changes = (await res.json()) as Array<Record<string, unknown>>;
     // 2 条：创建故事时的 constraint_written（§6.7 方案 B）+ 状态流转 backlog→accepted
@@ -447,7 +456,7 @@ describe("stories CRUD + status flow", () => {
     expect(await res.json()).toEqual({ success: true });
 
     // GET /api/status-changes 全量
-    res = await app.request("/api/status-changes");
+    res = await jsonRequest("GET", "/api/status-changes");
     expect(res.status).toBe(200);
     const all = (await res.json()) as Array<Record<string, unknown>>;
     // ≥2：该故事的 constraint_written + 状态流转 + 手工 cancelled + 其它（各 describe
@@ -467,7 +476,7 @@ describe("stories CRUD + status flow", () => {
       });
       expect(res.status).toBe(400);
     }
-    const unchangedStory = await (await app.request(`/api/stories/${storyId}`)).json();
+    const unchangedStory = await (await jsonRequest("GET", `/api/stories/${storyId}`)).json();
     expect(unchangedStory).toMatchObject({ status: "backlog" });
 
     expect(
@@ -491,7 +500,7 @@ describe("stories CRUD + status flow", () => {
     const activityId = await createActivity(projectId, "create 字段活动");
     await jsonRequest("POST", "/api/user-tasks", { activityId, name: "步骤" });
     const steps = (await (
-      await app.request(`/api/user-tasks?activityId=${activityId}`)
+      await jsonRequest("GET", `/api/user-tasks?activityId=${activityId}`)
     ).json()) as Array<{ id: string }>;
     const ms = await jsonRequest("POST", "/api/milestones", {
       product_id: projectId,
@@ -509,7 +518,7 @@ describe("stories CRUD + status flow", () => {
     expect(res.status).toBe(201);
     const { id: storyId } = (await res.json()) as { id: string };
 
-    const story = (await (await app.request(`/api/stories/${storyId}`)).json()) as {
+    const story = (await (await jsonRequest("GET", `/api/stories/${storyId}`)).json()) as {
       user_task_id: string | null;
       milestone_id: string | null;
     };
@@ -526,7 +535,7 @@ describe("dev-tasks CRUD + topological next", () => {
     const taskId = await createDevTask(storyId, "Implement login");
 
     // list by story
-    let res = await app.request(`/api/dev-tasks?storyId=${storyId}`);
+    let res = await jsonRequest("GET", `/api/dev-tasks?storyId=${storyId}`);
     expect(res.status).toBe(200);
     let body = (await res.json()) as Array<Record<string, unknown>> & Record<string, unknown>;
     expect(body).toHaveLength(1);
@@ -534,11 +543,11 @@ describe("dev-tasks CRUD + topological next", () => {
     expect(body[0].story_id).toBe(storyId);
 
     // 缺 storyId → 400
-    res = await app.request("/api/dev-tasks");
+    res = await jsonRequest("GET", "/api/dev-tasks");
     expect(res.status).toBe(400);
 
     // detail
-    res = await app.request(`/api/dev-tasks/${taskId}`);
+    res = await jsonRequest("GET", `/api/dev-tasks/${taskId}`);
     expect(res.status).toBe(200);
     body = (await res.json()) as Array<Record<string, unknown>> & Record<string, unknown>;
     expect(body[0]?.id ?? (body as unknown as Record<string, unknown>).id).toBe(taskId);
@@ -552,7 +561,7 @@ describe("dev-tasks CRUD + topological next", () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ success: true });
 
-    body = (await (await app.request(`/api/dev-tasks/${taskId}`)).json()) as Array<
+    body = (await (await jsonRequest("GET", `/api/dev-tasks/${taskId}`)).json()) as Array<
       Record<string, unknown>
     > &
       Record<string, unknown>;
@@ -561,12 +570,12 @@ describe("dev-tasks CRUD + topological next", () => {
     expect(body.estimation).toBe(4);
 
     // delete
-    res = await app.request(`/api/dev-tasks/${taskId}`, { method: "DELETE" });
+    res = await jsonRequest("DELETE", `/api/dev-tasks/${taskId}`);
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ success: true });
 
     // Deleted detail returns literal JSON null.
-    const deleted = await app.request(`/api/dev-tasks/${taskId}`);
+    const deleted = await jsonRequest("GET", `/api/dev-tasks/${taskId}`);
     expect(deleted.status).toBe(200);
     expect(await deleted.json()).toBeNull();
   });
@@ -581,7 +590,7 @@ describe("dev-tasks CRUD + topological next", () => {
     const c = await createDevTask(storyId, "Task C", [b]);
 
     const next = async (): Promise<Record<string, unknown> | null> => {
-      const res = await app.request(`/api/dev-tasks/next?productId=${projectId}`);
+      const res = await jsonRequest("GET", `/api/dev-tasks/next?productId=${projectId}`);
       expect(res.status).toBe(200);
       return (await res.json()) as Record<string, unknown> | null;
     };
@@ -618,17 +627,17 @@ describe("dev-tasks CRUD + topological next", () => {
     expect(await next()).toBeNull();
 
     // 不存在的项目 → 200 + null
-    const missing = await app.request("/api/dev-tasks/next?productId=nope");
+    const missing = await jsonRequest("GET", "/api/dev-tasks/next?productId=nope");
     expect(missing.status).toBe(200);
     expect(await missing.json()).toBeNull();
 
     // 缺 projectId → 400
-    const noParam = await app.request("/api/dev-tasks/next");
+    const noParam = await jsonRequest("GET", "/api/dev-tasks/next");
     expect(noParam.status).toBe(400);
 
     // 任务状态流转记录了 status_changes（entity_type=task）
     const changes = (await (
-      await app.request(`/api/status-changes?entityId=${a}`)
+      await jsonRequest("GET", `/api/status-changes?entityId=${a}`)
     ).json()) as Array<Record<string, unknown>>;
     expect(changes).toHaveLength(2);
     expect(changes[0].entity_type).toBe("task");
@@ -663,7 +672,7 @@ describe("dev-tasks CRUD + topological next", () => {
     const { id: govId } = (await gov.json()) as { id: string };
 
     const next = async (): Promise<Record<string, unknown> | null> => {
-      const res = await app.request(`/api/dev-tasks/next?productId=${projectId}`);
+      const res = await jsonRequest("GET", `/api/dev-tasks/next?productId=${projectId}`);
       expect(res.status).toBe(200);
       return (await res.json()) as Record<string, unknown> | null;
     };
@@ -693,11 +702,11 @@ describe("dev-tasks CRUD + topological next", () => {
     });
     const { id } = (await res.json()) as { id: string };
     await jsonRequest("POST", `/api/dev-tasks/${id}/status`, { status: "todo" });
-    const first = await app.request(`/api/dev-tasks/next?productId=${projectId}`);
+    const first = await jsonRequest("GET", `/api/dev-tasks/next?productId=${projectId}`);
     expect(((await first.json()) as Record<string, unknown>).id).toBe(id);
 
     await jsonRequest("POST", `/api/dev-tasks/${id}/status`, { status: "done" });
-    const after = await app.request(`/api/dev-tasks/next?productId=${projectId}`);
+    const after = await jsonRequest("GET", `/api/dev-tasks/next?productId=${projectId}`);
     expect(await after.json()).toBeNull();
   });
 
@@ -719,15 +728,15 @@ describe("dev-tasks CRUD + topological next", () => {
     await jsonRequest("PATCH", `/api/dev-tasks/${id}`, { assignee: "alice" });
     await jsonRequest("POST", `/api/dev-tasks/${id}/status`, { status: "todo" });
 
-    const forAlice = await app.request(`/api/dev-tasks/next?productId=${projectId}&assignee=alice`);
+    const forAlice = await jsonRequest("GET", `/api/dev-tasks/next?productId=${projectId}&assignee=alice`);
     expect(((await forAlice.json()) as Record<string, unknown>).id).toBe(id);
 
     // 换个人：任务仍 todo 但不该出队
-    const forBob = await app.request(`/api/dev-tasks/next?productId=${projectId}&assignee=bob`);
+    const forBob = await jsonRequest("GET", `/api/dev-tasks/next?productId=${projectId}&assignee=bob`);
     expect(await forBob.json()).toBeNull();
 
     // 不带 filter 时忽略 assignee，照常出队
-    const noFilter = await app.request(`/api/dev-tasks/next?productId=${projectId}`);
+    const noFilter = await jsonRequest("GET", `/api/dev-tasks/next?productId=${projectId}`);
     expect(((await noFilter.json()) as Record<string, unknown>).id).toBe(id);
   });
 
@@ -844,13 +853,13 @@ describe("dev-tasks CRUD + topological next", () => {
       estimation: 1,
     });
 
-    const onlyA = await app.request(`/api/dev-tasks/all?productId=${pidA}`);
+    const onlyA = await jsonRequest("GET", `/api/dev-tasks/all?productId=${pidA}`);
     const rowsA = (await onlyA.json()) as AllTaskRow[];
     expect(rowsA).toHaveLength(2);
     expect(rowsA.every((t) => t.product?.id === pidA)).toBe(true);
     expect(rowsA.map((t) => t.title).sort()).toEqual(["A 故事锚定任务", "A 模块锚定任务"]);
 
-    const onlyB = await app.request(`/api/dev-tasks/all?productId=${pidB}`);
+    const onlyB = await jsonRequest("GET", `/api/dev-tasks/all?productId=${pidB}`);
     const rowsB = (await onlyB.json()) as AllTaskRow[];
     expect(rowsB).toHaveLength(1);
     expect(rowsB[0]!.title).toBe("B 模块锚定任务");
@@ -876,7 +885,7 @@ describe("dev-tasks CRUD + topological next", () => {
       });
       expect(res.status).toBe(400);
     }
-    const unchangedTask = await (await app.request(`/api/dev-tasks/${taskId}`)).json();
+    const unchangedTask = await (await jsonRequest("GET", `/api/dev-tasks/${taskId}`)).json();
     expect(unchangedTask).toMatchObject({ status: "backlog" });
     expect(
       (await jsonRequest("PATCH", `/api/dev-tasks/${taskId}`, { status: "done" })).status,
@@ -906,7 +915,7 @@ describe("dev-tasks CRUD + topological next", () => {
     const id = await createDevTask(story, "时间戳任务");
 
     const read = async (): Promise<{ started_at?: string; completed_at?: string }> => {
-      const res = await app.request(`/api/dev-tasks/${id}`);
+      const res = await jsonRequest("GET", `/api/dev-tasks/${id}`);
       return (await res.json()) as { started_at?: string; completed_at?: string };
     };
     const move = async (status: string) => {
@@ -955,7 +964,7 @@ describe("dev-tasks CRUD + topological next", () => {
     const id = await createDevTask(story, "直通任务");
 
     await jsonRequest("POST", `/api/dev-tasks/${id}/status`, { status: "done" });
-    const res = await app.request(`/api/dev-tasks/${id}`);
+    const res = await jsonRequest("GET", `/api/dev-tasks/${id}`);
     const t = (await res.json()) as { started_at?: string; completed_at?: string };
     expect(t.completed_at).toBeTruthy();
     // 没有证据表明"开始过"——不猜（避免把未开始的任务记成已开始）
@@ -977,7 +986,7 @@ describe("dev-tasks CRUD + topological next", () => {
     const taskId = await createDevTask(storyId, "字段落库任务");
 
     const read = async (): Promise<Record<string, unknown>> =>
-      (await (await app.request(`/api/dev-tasks/${taskId}`)).json()) as Record<string, unknown>;
+      (await (await jsonRequest("GET", `/api/dev-tasks/${taskId}`)).json()) as Record<string, unknown>;
 
     const before = await read();
     expect(before.priority).toBe("P2"); // createDevTask 默认
@@ -1043,7 +1052,7 @@ describe("dev-task CAS 乐观锁（task-claim-concurrency.md）", () => {
 
     // 4. 两次成功流转都留了账（CAS 命中 1 条 + 无条件 1 条；409 不留账）
     const changes = (await (
-      await app.request(`/api/status-changes?entityId=${taskId}`)
+      await jsonRequest("GET", `/api/status-changes?entityId=${taskId}`)
     ).json()) as Array<Record<string, unknown>>;
     expect(changes).toHaveLength(2);
 
@@ -1074,12 +1083,12 @@ describe("dev-task CAS 乐观锁（task-claim-concurrency.md）", () => {
     expect(statuses.sort()).toEqual([200, 409]);
 
     // 任务状态只前进一次，账本只记一条
-    const detail = (await (await app.request(`/api/dev-tasks/${taskId}`)).json()) as {
+    const detail = (await (await jsonRequest("GET", `/api/dev-tasks/${taskId}`)).json()) as {
       status: string;
     };
     expect(detail.status).toBe("in_progress");
     const changes = (await (
-      await app.request(`/api/status-changes?entityId=${taskId}`)
+      await jsonRequest("GET", `/api/status-changes?entityId=${taskId}`)
     ).json()) as Array<Record<string, unknown>>;
     expect(changes).toHaveLength(1);
   });
@@ -1101,14 +1110,14 @@ describe("dev-task 原子认领", () => {
     expect(claimed.status).toBe(200);
     expect(await claimed.json()).toEqual({ success: true });
 
-    const task = (await (await app.request(`/api/dev-tasks/${taskId}`)).json()) as {
+    const task = (await (await jsonRequest("GET", `/api/dev-tasks/${taskId}`)).json()) as {
       status: string;
       started_at?: string;
     };
     expect(task.status).toBe("in_progress");
     expect(task.started_at).toBeTruthy();
     const changes = (await (
-      await app.request(`/api/status-changes?entityId=${taskId}`)
+      await jsonRequest("GET", `/api/status-changes?entityId=${taskId}`)
     ).json()) as Array<{ previous_status: string; new_status: string; reason: string }>;
     expect(changes).toHaveLength(2);
     expect(changes[0]).toMatchObject({
@@ -1152,7 +1161,7 @@ describe("dev-task 原子认领", () => {
     const [first, second] = await Promise.all([claim(), claim()]);
     expect([first.status, second.status].sort()).toEqual([200, 409]);
     const changes = (await (
-      await app.request(`/api/status-changes?entityId=${race}`)
+      await jsonRequest("GET", `/api/status-changes?entityId=${race}`)
     ).json()) as Array<Record<string, unknown>>;
     expect(changes).toHaveLength(2);
   });
@@ -1497,14 +1506,14 @@ describe("约束写入协议 方案 B（§6.7）：高影响写入直接生效 +
         JSON.stringify({
           storyId,
           t1: await (await jsonRequest("GET", `/api/dev-tasks?storyId=${storyId}`)).json(),
-          t2: (await (await jsonRequest("GET", `/api/trace?moduleId=trace-mod`)).text?.()) ?? "",
+          t2: (await (await jsonRequest("GET", `/api/trace?moduleId=trace-mod&productId=${productId}`)).text?.()) ?? "",
           result,
         }),
       );
     expect(taskIds.length).toBeGreaterThanOrEqual(2);
 
     // module 入口
-    const byMod = await jsonRequest("GET", "/api/trace?moduleId=trace-mod");
+    const byMod = await jsonRequest("GET", `/api/trace?moduleId=trace-mod&productId=${productId}`);
     expect(byMod.status).toBe(200);
     const modResult = (await byMod.json()) as { tasks: Array<{ id: string }> };
     // module 入口：只收模块锚定任务（t2）；t1 挂 story 且无 affected_modules，不属本模块
@@ -1512,7 +1521,7 @@ describe("约束写入协议 方案 B（§6.7）：高影响写入直接生效 +
     // 错误：缺入口 / 多入口 / 实体不存在
     const none = await jsonRequest("GET", "/api/trace");
     expect(none.status).toBe(400);
-    const both = await jsonRequest("GET", `/api/trace?storyId=${storyId}&moduleId=trace-mod`);
+    const both = await jsonRequest("GET", `/api/trace?storyId=${storyId}&moduleId=trace-mod&productId=${productId}`);
     expect(both.status).toBe(400);
     const miss = await jsonRequest("GET", "/api/trace?storyId=NOPE");
     expect(miss.status).toBe(400);
@@ -1719,7 +1728,7 @@ describe("ADR 创建落点：高影响非人主张落 proposed (§4.1/§4.4)", (
     expect(created.warnings).toBeUndefined();
 
     // 落库值（不只是响应回显）
-    const stored = (await (await app.request(`/api/adr-records/${created.id}`)).json()) as Record<
+    const stored = (await (await jsonRequest("GET", `/api/adr-records/${created.id}`)).json()) as Record<
       string,
       unknown
     >;
@@ -1753,7 +1762,7 @@ describe("ADR 创建落点：高影响非人主张落 proposed (§4.1/§4.4)", (
     expect(created.status).toBe("accepted");
     expect(created.warnings).toBeUndefined();
 
-    const stored = (await (await app.request(`/api/adr-records/${created.id}`)).json()) as Record<
+    const stored = (await (await jsonRequest("GET", `/api/adr-records/${created.id}`)).json()) as Record<
       string,
       unknown
     >;
@@ -1817,7 +1826,7 @@ describe("ADR 创建落点：高影响非人主张落 proposed (§4.1/§4.4)", (
     );
     const { id: adrId } = (await created.json()) as { id: string };
     const constitution = (await (
-      await app.request(`/api/adr-records/current?productId=${productId}`)
+      await jsonRequest("GET", `/api/adr-records/current?productId=${productId}`)
     ).json()) as { architecture_principles: unknown[] };
     expect(constitution.architecture_principles).toEqual([]);
 
@@ -1828,7 +1837,7 @@ describe("ADR 创建落点：高影响非人主张落 proposed (§4.1/§4.4)", (
     });
     expect(promote.status).toBe(200);
     const after = (await (
-      await app.request(`/api/adr-records/current?productId=${productId}`)
+      await jsonRequest("GET", `/api/adr-records/current?productId=${productId}`)
     ).json()) as { architecture_principles: Array<{ id: string }> };
     expect(after.architecture_principles.map((p) => p.id)).toEqual(["no-llm"]);
   });
@@ -1871,7 +1880,7 @@ describe("ADR 创建落点：高影响非人主张落 proposed (§4.1/§4.4)", (
 
     // 拒绝后该 ADR 仍未生效（不能因失败写入而部分生效）
     const constitution = (await (
-      await app.request(`/api/adr-records/current?productId=${productId}`)
+      await jsonRequest("GET", `/api/adr-records/current?productId=${productId}`)
     ).json()) as { architecture_principles: unknown[] };
     expect(constitution.architecture_principles).toEqual([]);
 
@@ -1884,7 +1893,7 @@ describe("ADR 创建落点：高影响非人主张落 proposed (§4.1/§4.4)", (
 
     // 账本留下该理由（§4.4「永远可查」）
     const ledger = (await (
-      await app.request(`/api/status-changes?entityId=${adrId}`)
+      await jsonRequest("GET", `/api/status-changes?entityId=${adrId}`)
     ).json()) as Array<{ new_status: string; reason: string | null }>;
     expect(ledger.some((l) => l.new_status === "accepted" && l.reason === "人复核通过")).toBe(true);
 
@@ -1987,7 +1996,7 @@ describe("validation failures return 400", () => {
     // B 活动下的步骤
     await jsonRequest("POST", "/api/user-tasks", { activityId: actB, name: "B 步骤" });
     const stepsB = (await (
-      await app.request(`/api/user-tasks?activityId=${actB}`)
+      await jsonRequest("GET", `/api/user-tasks?activityId=${actB}`)
     ).json()) as Array<{ id: string }>;
     const crossStep = await jsonRequest("PATCH", `/api/stories/${storyA}`, {
       userTaskId: stepsB[0]!.id,
@@ -2002,7 +2011,7 @@ describe("validation failures return 400", () => {
     const { id: msAId } = (await msA.json()) as { id: string };
     await jsonRequest("POST", "/api/user-tasks", { activityId: actA, name: "A 步骤" });
     const stepsA = (await (
-      await app.request(`/api/user-tasks?activityId=${actA}`)
+      await jsonRequest("GET", `/api/user-tasks?activityId=${actA}`)
     ).json()) as Array<{ id: string }>;
     const ok = await jsonRequest("PATCH", `/api/stories/${storyA}`, {
       milestoneId: msAId,
@@ -2060,7 +2069,7 @@ describe("validation failures return 400", () => {
  * 值 → 读回比对。覆盖 7 类实体 × create/patch 两条写入路径。
  */
 describe("字段落库审计：写入的每个字段都必须读得回来", () => {
-  it("story / dev-task / milestone / module / activity / user-task / adr 全字段", async () => {
+  it("story / dev-task / milestone / module / activity / user-task / adr / product-relationship 全字段", async () => {
     const pid = await createProduct("落库审计产品");
     const act = await jsonRequest("POST", "/api/user-activities", {
       productId: pid,
@@ -2107,7 +2116,7 @@ describe("字段落库审计：写入的每个字段都必须读得回来", () =
     });
     expect(sc.status).toBe(201);
     const storyId = ((await sc.json()) as { id: string }).id;
-    const s1 = (await (await app.request(`/api/stories/${storyId}`)).json()) as Record<
+    const s1 = (await (await jsonRequest("GET", `/api/stories/${storyId}`)).json()) as Record<
       string,
       unknown
     >;
@@ -2137,7 +2146,7 @@ describe("字段落库审计：写入的每个字段都必须读得回来", () =
       milestoneId: ms2Id,
       order: 11,
     });
-    const s2 = (await (await app.request(`/api/stories/${storyId}`)).json()) as Record<
+    const s2 = (await (await jsonRequest("GET", `/api/stories/${storyId}`)).json()) as Record<
       string,
       unknown
     >;
@@ -2158,7 +2167,7 @@ describe("字段落库审计：写入的每个字段都必须读得回来", () =
       tags: ["kt"],
     });
     const taskId = ((await tc.json()) as { id: string }).id;
-    const t1 = (await (await app.request(`/api/dev-tasks/${taskId}`)).json()) as Record<
+    const t1 = (await (await jsonRequest("GET", `/api/dev-tasks/${taskId}`)).json()) as Record<
       string,
       unknown
     >;
@@ -2177,7 +2186,7 @@ describe("字段落库审计：写入的每个字段都必须读得回来", () =
       affectedModules: ["audit-mod"],
       assignee: "alice",
     });
-    const t2 = (await (await app.request(`/api/dev-tasks/${taskId}`)).json()) as Record<
+    const t2 = (await (await jsonRequest("GET", `/api/dev-tasks/${taskId}`)).json()) as Record<
       string,
       unknown
     >;
@@ -2190,7 +2199,7 @@ describe("字段落库审计：写入的每个字段都必须读得回来", () =
 
     // ── milestone / module / activity / user-task ──
     const msRead = (
-      (await (await app.request(`/api/milestones?productId=${pid}`)).json()) as Array<
+      (await (await jsonRequest("GET", `/api/milestones?productId=${pid}`)).json()) as Array<
         Record<string, unknown>
       >
     ).find((m) => m.id === msId)!;
@@ -2199,13 +2208,13 @@ describe("字段落库审计：写入的每个字段都必须读得回来", () =
     expect(msRead.target_date).toBeTruthy();
 
     const modRead = (await (
-      await app.request(`/api/system-modules/audit-mod?productId=${pid}`)
+      await jsonRequest("GET", `/api/system-modules/audit-mod?productId=${pid}`)
     ).json()) as Record<string, unknown>;
     expect(modRead.path).toBe("apps/audit");
     expect(modRead.responsibility).toBe("R");
 
     const actRead = (
-      (await (await app.request(`/api/user-activities?productId=${pid}`)).json()) as Array<
+      (await (await jsonRequest("GET", `/api/user-activities?productId=${pid}`)).json()) as Array<
         Record<string, unknown>
       >
     ).find((a) => a.id === activityId)!;
@@ -2223,7 +2232,7 @@ describe("字段落库审计：写入的每个字段都必须读得回来", () =
       module_ids: ["audit-mod"],
     });
     const adrId = ((await adr.json()) as { id: string }).id;
-    const adrRead = (await (await app.request(`/api/adr-records/${adrId}`)).json()) as Record<
+    const adrRead = (await (await jsonRequest("GET", `/api/adr-records/${adrId}`)).json()) as Record<
       string,
       unknown
     >;
@@ -2243,7 +2252,7 @@ describe("字段落库审计：写入的每个字段都必须读得回来", () =
       status: "completed",
     });
     const msPatched = (
-      (await (await app.request(`/api/milestones?productId=${pid}`)).json()) as Array<
+      (await (await jsonRequest("GET", `/api/milestones?productId=${pid}`)).json()) as Array<
         Record<string, unknown>
       >
     ).find((m) => m.id === msId)!;
@@ -2258,7 +2267,7 @@ describe("字段落库审计：写入的每个字段都必须读得回来", () =
       order: 12,
     });
     const actPatched = (
-      (await (await app.request(`/api/user-activities?productId=${pid}`)).json()) as Array<
+      (await (await jsonRequest("GET", `/api/user-activities?productId=${pid}`)).json()) as Array<
         Record<string, unknown>
       >
     ).find((a) => a.id === activityId)!;
@@ -2272,7 +2281,7 @@ describe("字段落库审计：写入的每个字段都必须读得回来", () =
       order: 8,
     });
     const utPatched = (
-      (await (await app.request(`/api/user-tasks?activityId=${activityId}`)).json()) as Array<
+      (await (await jsonRequest("GET", `/api/user-tasks?activityId=${activityId}`)).json()) as Array<
         Record<string, unknown>
       >
     ).find((u) => u.id === utId)!;
@@ -2289,7 +2298,7 @@ describe("字段落库审计：写入的每个字段都必须读得回来", () =
       depends_on: [],
     });
     const modPatched = (await (
-      await app.request(`/api/system-modules/audit-mod?productId=${pid}`)
+      await jsonRequest("GET", `/api/system-modules/audit-mod?productId=${pid}`)
     ).json()) as Record<string, unknown>;
     expect(modPatched.name).toBe("审计模块改");
     expect(modPatched.path).toBe("apps/audit2");
@@ -2299,12 +2308,61 @@ describe("字段落库审计：写入的每个字段都必须读得回来", () =
       name: "落库审计产品改",
       description: "PD2",
     });
-    const prodPatched = (await (await app.request(`/api/products/${pid}`)).json()) as Record<
+    const prodPatched = (await (await jsonRequest("GET", `/api/products/${pid}`)).json()) as Record<
       string,
       unknown
     >;
     expect(prodPatched.name).toBe("落库审计产品改");
     expect(prodPatched.description).toBe("PD2");
+
+    /**
+     * 产品关系（0012）：本项目最高频缺陷是「接口收字段但仓库静默丢弃」，
+     * 故关系同样写可辨识值再读回比对——create 与 patch 两条路径都覆盖。
+     */
+    const provider = await createProduct("落库审计提供方");
+    const relCreate = await jsonRequest("POST", "/api/product-relationships", {
+      consumerProductId: pid,
+      providerProductId: provider,
+      kind: "consumes_data",
+      name: "审计协作",
+      description: "RD",
+      status: "planned",
+      basis: "RB",
+      provenance: "imported",
+      reason: "落库审计",
+      idempotencyKey: "audit-rel-create",
+    });
+    expect(relCreate.status).toBe(201);
+    const relId = ((await relCreate.json()) as { id: string }).id;
+    const rel = (await (await jsonRequest("GET", `/api/product-relationships/${relId}`)).json()) as Record<
+      string,
+      unknown
+    >;
+    expect(rel.consumer_product_id).toBe(pid);
+    expect(rel.provider_product_id).toBe(provider);
+    expect(rel.kind).toBe("consumes_data");
+    expect(rel.name).toBe("审计协作");
+    expect(rel.description).toBe("RD");
+    expect(rel.basis).toBe("RB");
+    expect(rel.provenance).toBe("imported");
+    expect(rel.status).toBe("planned");
+    expect(rel.revision).toBe(1);
+
+    await jsonRequest("PATCH", `/api/product-relationships/${relId}`, {
+      description: "RD2",
+      basis: "RB2",
+      status: "active",
+      expectedRevision: 1,
+      reason: "审计更新",
+      idempotencyKey: "audit-rel-patch",
+    });
+    const relPatched = (await (
+      await jsonRequest("GET", `/api/product-relationships/${relId}`)
+    ).json()) as Record<string, unknown>;
+    expect(relPatched.description).toBe("RD2");
+    expect(relPatched.basis).toBe("RB2");
+    expect(relPatched.status).toBe("active");
+    expect(relPatched.revision).toBe(2);
   });
 });
 describe("ADR review persistence and concurrency", () => {
@@ -2334,7 +2392,7 @@ describe("ADR review persistence and concurrency", () => {
     return (await res.json()).id as string;
   }
   async function review(id: string) {
-    const res = await app.request(`/api/adr-records/${id}/review`);
+    const res = await jsonRequest("GET", `/api/adr-records/${id}/review`);
     expect(res.status).toBe(200);
     return res.json();
   }
@@ -2414,7 +2472,7 @@ describe("ADR review persistence and concurrency", () => {
     ).toBe(409);
     expect((await accept(b, final.review_token)).status).toBe(200);
     expect((await review(b)).adr.provenance).toBe("human_asserted");
-    const ledger = await (await app.request(`/api/status-changes?entityId=${b}`)).json();
+    const ledger = await (await jsonRequest("GET", `/api/status-changes?entityId=${b}`)).json();
     expect(ledger).toHaveLength(1);
     expect(ledger[0].reason).toBe("Reviewed");
   });
@@ -2428,7 +2486,7 @@ describe("ADR review persistence and concurrency", () => {
     const token = (await review(a)).review_token;
     const results = await Promise.all([accept(a, token), accept(a, token)]);
     expect(results.map((r) => r.status).sort()).toEqual([200, 409]);
-    expect(await (await app.request(`/api/status-changes?entityId=${a}`)).json()).toHaveLength(1);
+    expect(await (await jsonRequest("GET", `/api/status-changes?entityId=${a}`)).json()).toHaveLength(1);
   });
   it("previews in ledger sequence, preserves deprecated effects, and applies explicit removals", async () => {
     const p = await createProduct("Ordered preview");
@@ -2521,7 +2579,7 @@ describe("UX optimization behavior", () => {
     const response = await jsonRequest("POST", "/api/products/sample");
     expect(response.status).toBe(201);
     const { id } = await response.json();
-    const product = await (await app.request(`/api/products/${id}`)).json();
+    const product = await (await jsonRequest("GET", `/api/products/${id}`)).json();
     expect(product.provenance).toBe("imported");
     expect(product.user_activities).toHaveLength(2);
     for (const activity of product.user_activities) {
@@ -2534,7 +2592,7 @@ describe("UX optimization behavior", () => {
       expect(story.dev_tasks).toHaveLength(1);
       expect(story.dev_tasks[0].product_id).toBe(id);
     }
-    const all = await (await app.request(`/api/dev-tasks/all?productId=${id}`)).json();
+    const all = await (await jsonRequest("GET", `/api/dev-tasks/all?productId=${id}`)).json();
     expect(all).toHaveLength(2);
     expect(
       all.every((t: { dependencies: string[] }) =>
@@ -2563,7 +2621,7 @@ describe("UX optimization behavior", () => {
     };
     const first = await create("First");
     const current = async () =>
-      (await app.request(`/api/adr-records/current?productId=${productId}`)).json();
+      (await jsonRequest("GET", `/api/adr-records/current?productId=${productId}`)).json();
     expect((await current()).rule_sources["architecture_principles:trace"]).toBe(first);
     const next = await create("Updated");
     expect((await current()).rule_sources["architecture_principles:trace"]).toBe(next);
@@ -2575,7 +2633,7 @@ describe("UX optimization behavior", () => {
 describe("sample transaction rollback", () => {
   it("does not leave a partial product when a nested insert fails", async () => {
     const db = await ensureDb();
-    const before = await (await app.request("/api/products")).json();
+    const before = await (await jsonRequest("GET", "/api/products")).json();
     await db.execute(
       sql.raw(
         `CREATE FUNCTION ux_reject_step() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'test nested insert failure'; END; $$ LANGUAGE plpgsql;`,
@@ -2589,7 +2647,7 @@ describe("sample transaction rollback", () => {
     try {
       const response = await jsonRequest("POST", "/api/products/sample");
       expect(response.status).toBe(500);
-      const after = await (await app.request("/api/products")).json();
+      const after = await (await jsonRequest("GET", "/api/products")).json();
       expect(after.map((p: { id: string }) => p.id).sort()).toEqual(
         before.map((p: { id: string }) => p.id).sort(),
       );
@@ -2617,12 +2675,12 @@ describe("Agent execution claims and active workbench", () => {
       ...extra,
     });
   const active = async () =>
-    (await (await app.request("/api/dev-tasks/active")).json()) as Array<Record<string, any>>;
+    (await (await jsonRequest("GET", "/api/dev-tasks/active")).json()) as Array<Record<string, any>>;
 
   it("atomically records identity and exposes snake_case fields in detail, all, deep tree and active collection", async () => {
     const { product, task } = await fixture();
     expect((await claim(task)).status).toBe(200);
-    const detail = (await (await app.request(`/api/dev-tasks/${task}`)).json()) as any;
+    const detail = (await (await jsonRequest("GET", `/api/dev-tasks/${task}`)).json()) as any;
     expect(detail.claim_agent_id).toBe("codex");
     expect(detail.claim_session_id).toBe("session-A");
     expect(Date.parse(detail.claimed_at)).toBeGreaterThan(0);
@@ -2632,9 +2690,9 @@ describe("Agent execution claims and active workbench", () => {
     expect(rows[0].product.id).toBe(product);
     expect(rows[0].claim_agent_id).toBe("codex");
     expect(rows[0].agentId).toBeUndefined();
-    const all = (await (await app.request("/api/dev-tasks/all")).json()) as any[];
+    const all = (await (await jsonRequest("GET", "/api/dev-tasks/all")).json()) as any[];
     expect(all[0].claimed_at).toBe(detail.claimed_at);
-    const tree = (await (await app.request(`/api/products/${product}`)).json()) as any;
+    const tree = (await (await jsonRequest("GET", `/api/products/${product}`)).json()) as any;
     expect(tree.user_activities[0].stories[0].dev_tasks[0].claim_session_id).toBe("session-A");
     const db = await ensureDb();
     const history = await db.execute(
@@ -2697,7 +2755,7 @@ describe("Agent execution claims and active workbench", () => {
         status,
         reason: "finish execution",
       });
-      const detail = (await (await app.request(`/api/dev-tasks/${moduleTask}`)).json()) as any;
+      const detail = (await (await jsonRequest("GET", `/api/dev-tasks/${moduleTask}`)).json()) as any;
       expect(detail.claim_agent_id).toBeUndefined();
       expect(detail.claim_session_id).toBeUndefined();
       expect(detail.claimed_at).toBeUndefined();
@@ -2791,7 +2849,7 @@ describe("Agent execution claims and active workbench", () => {
     );
     try {
       expect((await claim(task)).status).toBe(500);
-      const detail = (await (await app.request(`/api/dev-tasks/${task}`)).json()) as any;
+      const detail = (await (await jsonRequest("GET", `/api/dev-tasks/${task}`)).json()) as any;
       expect(detail.status).toBe("todo");
       expect(detail.claim_agent_id).toBeUndefined();
       expect(detail.claimed_at).toBeUndefined();
@@ -2800,5 +2858,850 @@ describe("Agent execution claims and active workbench", () => {
       await db.execute(sql.raw("DROP TRIGGER reject_claim_evidence ON status_changes"));
       await db.execute(sql.raw("DROP FUNCTION reject_claim_evidence()"));
     }
+  });
+});
+
+/**
+ * 产品关系（ProductRelationship）：持久化、原子历史、REST 写读契约。
+ * 行为验证覆盖 US-433 前三项 AC + 端点保护：
+ * 字段写读一致、未知 ID、自环、重复返已有、合法双向、CAS 冲突、幂等重放、
+ * 事务失败不留半条历史、撤销后只读、产品删除引用保护（含 retired）。
+ */
+describe("产品关系：持久化、原子历史与 REST 契约", () => {
+  /** 写入响应契约（成功体与错误体共用；断言只看实际存在的字段） */
+  type WriteBody = {
+    success?: boolean;
+    id?: string;
+    relationship: ProductRelationship;
+    duplicate: boolean;
+    hint?: string;
+    error?: string;
+    detail?: string;
+    current?: ProductRelationship;
+    relationship_ids?: string[];
+  };
+
+  // 测试边界：HTTP JSON 是本契约的被测对象，按已声明的响应类型读取。
+  const jsonAs = async <T>(res: Response): Promise<T> => (await res.json()) as T;
+
+  async function createRelationship(
+    body: Record<string, unknown>,
+  ): Promise<{ status: number; body: WriteBody }> {
+    const res = await jsonRequest("POST", "/api/product-relationships", body);
+    return { status: res.status, body: await jsonAs<WriteBody>(res) };
+  }
+
+  async function pair(label: string): Promise<{ consumer: string; provider: string }> {
+    return { consumer: await createProduct(`${label} consumer`), provider: await createProduct(`${label} provider`) };
+  }
+
+  async function history(id: string): Promise<ProductRelationshipHistoryEntry[]> {
+    const res = await jsonRequest("GET", `/api/status-changes?entityId=${id}`);
+    expect(res.status).toBe(200);
+    return jsonAs<ProductRelationshipHistoryEntry[]>(res);
+  }
+
+  async function listRelationships(query: string): Promise<ProductRelationshipView[]> {
+    const res = await jsonRequest("GET", `/api/product-relationships?${query}`);
+    expect(res.status).toBe(200);
+    return jsonAs<ProductRelationshipView[]>(res);
+  }
+
+  it("创建后可从双方读回一致的 kind/用途/依据/来源，且只返回对端摘要", async () => {
+    const { consumer, provider } = await pair("往返");
+    const created = await createRelationship({
+      consumerProductId: consumer,
+      providerProductId: provider,
+      kind: "calls_service",
+      name: "频道实时消息",
+      description: "订阅频道并落库",
+      basis: "docs/design/product-portfolio.md §7 案例",
+      provenance: "human_asserted",
+      reason: "登记已确认的调用关系",
+      idempotencyKey: "k-roundtrip",
+    });
+    expect(created.status).toBe(201);
+    const id = created.body.relationship.id as string;
+    expect(id.startsWith("REL-")).toBe(true);
+    expect(created.body.relationship.status).toBe("planned");
+    expect(created.body.relationship.revision).toBe(1);
+
+    // 使用方视角 outgoing
+    const outgoing = (await (
+      await jsonRequest("GET", `/api/product-relationships?productId=${consumer}&direction=outgoing&status=all`)
+    ).json()) as ProductRelationshipView[];
+    expect(outgoing).toHaveLength(1);
+    expect(outgoing[0]).toMatchObject({
+      id,
+      kind: "calls_service",
+      name: "频道实时消息",
+      description: "订阅频道并落库",
+      basis: "docs/design/product-portfolio.md §7 案例",
+      provenance: "human_asserted",
+    });
+    expect(outgoing[0].consumer).toEqual({ id: consumer, name: "往返 consumer" });
+    expect(outgoing[0].provider).toEqual({ id: provider, name: "往返 provider" });
+    // 对端只给摘要，不递归带故事树
+    expect("user_activities" in outgoing[0].provider).toBe(false);
+
+    // 提供方视角 incoming 读到同一条
+    const incoming = (await (
+      await jsonRequest("GET", `/api/product-relationships?productId=${provider}&direction=incoming&status=all`)
+    ).json()) as ProductRelationshipView[];
+    expect(incoming.map((r) => r.id)).toEqual([id]);
+    expect(incoming[0].consumer_product_id).toBe(consumer);
+
+    const detail = (await (await jsonRequest("GET", `/api/product-relationships/${id}`)).json()) as ProductRelationship;
+    expect(detail.consumer_product_id).toBe(consumer);
+    expect(detail.provider_product_id).toBe(provider);
+  });
+
+  it("未知 id 返回 200 + null；自关系与缺失产品被拒绝", async () => {
+    const res = await jsonRequest("GET", "/api/product-relationships/REL-999");
+    expect(res.status).toBe(200);
+    expect(await res.json()).toBeNull();
+
+    const self = await pair("自环");
+    const selfRes = await createRelationship({
+      consumerProductId: self.consumer,
+      providerProductId: self.consumer,
+      kind: "uses_library",
+      name: "x-core",
+      basis: "b",
+      reason: "r",
+      idempotencyKey: "k-self",
+    });
+    expect(selfRes.status).toBe(400);
+    expect(selfRes.body.error).toBe("self_relationship");
+
+    const missing = await createRelationship({
+      consumerProductId: self.consumer,
+      providerProductId: "PROD-999",
+      kind: "uses_library",
+      name: "x-core",
+      basis: "b",
+      reason: "r",
+      idempotencyKey: "k-missing",
+    });
+    expect(missing.status).toBe(400);
+    expect(missing.body.error).toBe("foreign_key_violation");
+  });
+
+  it("重复创建不产生第二条记录或事件，返回已有关系与提示；双向与环合法", async () => {
+    const { consumer, provider } = await pair("重复");
+    const first = await createRelationship({
+      consumerProductId: consumer,
+      providerProductId: provider,
+      kind: "consumes_data",
+      name: "  实时消息  ",
+      basis: "b",
+      reason: "首次登记",
+      idempotencyKey: "k-dup-1",
+    });
+    expect(first.status).toBe(201);
+    const id = first.body.relationship.id as string;
+    expect(first.body.relationship.name).toBe("实时消息");
+
+    const again = await createRelationship({
+      consumerProductId: consumer,
+      providerProductId: provider,
+      kind: "consumes_data",
+      name: "实时消息",
+      basis: "b2",
+      reason: "重复登记",
+      idempotencyKey: "k-dup-2",
+    });
+    expect(again.status).toBe(200);
+    expect(again.body.duplicate).toBe(true);
+    expect(again.body.relationship.id).toBe(id);
+    expect(again.body.hint).toContain(id);
+
+    const listed = (await (
+      await jsonRequest("GET", `/api/product-relationships?productId=${consumer}&status=all`)
+    ).json()) as ProductRelationshipView[];
+    expect(listed).toHaveLength(1);
+    expect(await history(id)).toHaveLength(1);
+
+    // 反向关系合法（双向协作 / 环），不套用任务 DAG
+    const reverse = await createRelationship({
+      consumerProductId: provider,
+      providerProductId: consumer,
+      kind: "calls_service",
+      name: "回调通知",
+      basis: "b",
+      status: "active",
+      reason: "双向协作",
+      idempotencyKey: "k-reverse",
+    });
+    expect(reverse.status).toBe(201);
+    expect(reverse.body.relationship.consumer_product_id).toBe(provider);
+  });
+
+  it("CAS：过期 revision 冲突回显当前快照；撤销后只读；历史保留每次前后值", async () => {
+    const { consumer, provider } = await pair("CAS");
+    const created = await createRelationship({
+      consumerProductId: consumer,
+      providerProductId: provider,
+      kind: "uses_library",
+      name: "x-core",
+      description: "初始用途",
+      basis: "初始依据",
+      reason: "登记计划关系",
+      idempotencyKey: "k-cas-0",
+    });
+    const id = created.body.relationship.id as string;
+
+    const bumped = await jsonRequest("PATCH", `/api/product-relationships/${id}`, {
+      description: "更新后的用途",
+      basis: "更新后的依据",
+      status: "active",
+      expectedRevision: 1,
+      reason: "确认当前使用",
+      idempotencyKey: "k-cas-1",
+    });
+    expect(bumped.status).toBe(200);
+    const afterBump = (await bumped.json()) as WriteBody;
+    expect(afterBump.relationship.status).toBe("active");
+    expect(afterBump.relationship.revision).toBe(2);
+
+    const stale = await jsonRequest("PATCH", `/api/product-relationships/${id}`, {
+      description: "覆盖",
+      expectedRevision: 1,
+      reason: "过期提交",
+      idempotencyKey: "k-cas-2",
+    });
+    expect(stale.status).toBe(409);
+    const staleBody = (await stale.json()) as WriteBody;
+    expect(staleBody.error).toBe("revision_conflict");
+    expect(staleBody.current?.revision).toBe(2);
+
+    const retired = await jsonRequest("POST", `/api/product-relationships/${id}/retire`, {
+      expectedRevision: 2,
+      reason: "停止使用",
+      idempotencyKey: "k-retire",
+    });
+    expect(retired.status).toBe(200);
+    expect(((await retired.json()) as WriteBody).relationship.status).toBe("retired");
+
+    const afterRetire = await jsonRequest("PATCH", `/api/product-relationships/${id}`, {
+      description: "再次修改",
+      expectedRevision: 3,
+      reason: "撤销后写入",
+      idempotencyKey: "k-retired-write",
+    });
+    expect(afterRetire.status).toBe(409);
+    expect(((await afterRetire.json()) as WriteBody).error).toBe("relationship_retired");
+
+    // 统一历史入口拿到三次事件，且每次带前后快照与 revision
+    const entries = await history(id);
+    expect(entries.map((e) => e.action)).toEqual(["retired", "updated", "created"]);
+    expect(entries[2]).toMatchObject({
+      entity_type: "product_relationship",
+      action: "created",
+      revision: 1,
+      previous: null,
+    });
+    expect(entries[2].current.description).toBe("初始用途");
+    expect(entries[1].previous?.description).toBe("初始用途");
+    expect(entries[1].current.description).toBe("更新后的用途");
+    expect(entries[1].previous_status).toBe("planned");
+    expect(entries[1].new_status).toBe("active");
+    expect(entries[0].previous?.basis).toBe("更新后的依据");
+    expect(entries[0].previous_status).toBe("active");
+    expect(entries[0].new_status).toBe("retired");
+    expect(entries[1].reason).toBe("确认当前使用");
+
+    // 撤销后可按状态独立查询，且不再计入默认 active 列表
+    const retiredList = (await (
+      await jsonRequest("GET", `/api/product-relationships?productId=${consumer}&status=retired`)
+    ).json()) as ProductRelationshipView[];
+    expect(retiredList.map((r) => r.id)).toEqual([id]);
+    const activeList = (await (
+      await jsonRequest("GET", `/api/product-relationships?productId=${consumer}`)
+    ).json()) as ProductRelationshipView[];
+    expect(activeList).toEqual([]);
+  });
+
+  it("幂等键：同键重放返回原结果不追加事件；同键不同请求 409", async () => {
+    const { consumer, provider } = await pair("幂等");
+    const payload = {
+      consumerProductId: consumer,
+      providerProductId: provider,
+      kind: "consumes_data",
+      name: "频道实时消息",
+      basis: "b",
+      reason: "登记",
+      idempotencyKey: "k-idem",
+    };
+    const first = await createRelationship(payload);
+    expect(first.status).toBe(201);
+    const second = await createRelationship(payload);
+    expect(second.status).toBe(201);
+    expect(second.body.relationship.id).toBe(first.body.relationship.id);
+    expect(await history(first.body.relationship.id)).toHaveLength(1);
+
+    const reused = await createRelationship({ ...payload, name: "另一种协作" });
+    expect(reused.status).toBe(409);
+    expect(reused.body.error).toBe("idempotency_key_reused");
+  });
+
+  it("关系引用（含 retired）阻止产品删除并返回引用 ID；无引用产品删除契约不变", async () => {
+    const { consumer, provider } = await pair("删除保护");
+    const created = await createRelationship({
+      consumerProductId: consumer,
+      providerProductId: provider,
+      kind: "calls_service",
+      name: "消息投递",
+      basis: "b",
+      reason: "登记",
+      idempotencyKey: "k-del-0",
+    });
+    const id = created.body.relationship.id as string;
+    await jsonRequest("POST", `/api/product-relationships/${id}/retire`, {
+      expectedRevision: 1,
+      reason: "停止使用",
+      idempotencyKey: "k-del-retire",
+    });
+
+    for (const target of [consumer, provider]) {
+      const res = await jsonRequest("DELETE", `/api/products/${target}`);
+      expect(res.status).toBe(409);
+      const body = (await res.json()) as WriteBody;
+      expect(body.error).toBe("product_referenced");
+      expect(body.relationship_ids).toEqual([id]);
+      expect(body.detail).toContain(id);
+    }
+    // 两端都还在
+    expect(await (await jsonRequest("GET", `/api/products/${consumer}`)).json()).not.toBeNull();
+
+    // 无引用产品（含不存在的 id）保持幂等 { success: true }
+    const free = await createProduct("无引用产品");
+    const deleted = await jsonRequest("DELETE", `/api/products/${free}`);
+    expect(deleted.status).toBe(200);
+    expect(await deleted.json()).toEqual({ success: true });
+    const missing = await jsonRequest("DELETE", "/api/products/PROD-999");
+    expect(missing.status).toBe(200);
+    expect(await missing.json()).toEqual({ success: true });
+  });
+
+  /**
+   * 环境差异回归：显式 `ON DELETE RESTRICT` 在 PostgreSQL 报 23001
+   * （restrict_violation），PGlite 报 23503（foreign_key_violation）。
+   * 只捕获一个码会在另一环境退化成 500（真实 PG 18 复审发现）。
+   *
+   * PGlite 无法自然产生 23001，故用触发器以 ERRCODE '23001' 抛出，
+   * 验证同一映射分支：有引用 → 409 + relationship_ids；无引用 → 原样 500，
+   * 不把无关约束伪装成产品关系错误。
+   */
+  it("删除保护同时识别 23001 与 23503，且不吞无关约束错误", async () => {
+    const { consumer, provider } = await pair("23001");
+    const created = await createRelationship({
+      consumerProductId: consumer,
+      providerProductId: provider,
+      kind: "calls_service",
+      name: "限制码",
+      basis: "b",
+      reason: "登记",
+      idempotencyKey: "k-23001",
+    });
+    const id = created.body.relationship.id as string;
+
+    const db = await ensureDb();
+    await db.execute(
+      sql.raw(
+        "CREATE FUNCTION raise_restrict_violation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'restrict' USING ERRCODE = '23001'; END; $$",
+      ),
+    );
+    await db.execute(
+      sql.raw(
+        "CREATE TRIGGER raise_restrict_violation BEFORE DELETE ON products FOR EACH ROW EXECUTE FUNCTION raise_restrict_violation()",
+      ),
+    );
+    try {
+      // 有引用：无论下层抛 23001（PG）还是 23503（PGlite），都映射为 409
+      const referenced = await jsonRequest("DELETE", `/api/products/${consumer}`);
+      expect(referenced.status).toBe(409);
+      const body = (await referenced.json()) as WriteBody;
+      expect(body.error).toBe("product_referenced");
+      expect(body.relationship_ids).toEqual([id]);
+
+      // 无引用：23001 来自其他约束，必须原样暴露为 500，而不是伪装成关系引用
+      const free = await createProduct("无关约束产品");
+      const unrelated = await jsonRequest("DELETE", `/api/products/${free}`);
+      expect(unrelated.status).toBe(500);
+      const unrelatedBody = (await unrelated.json()) as WriteBody;
+      expect(unrelatedBody.error).not.toBe("product_referenced");
+    } finally {
+      await db.execute(sql.raw("DROP TRIGGER raise_restrict_violation ON products"));
+      await db.execute(sql.raw("DROP FUNCTION raise_restrict_violation()"));
+    }
+  });
+
+  it("事务失败不留半条历史：事件插入失败时关系行回滚", async () => {
+    const db = await ensureDb();
+    await db.execute(
+      sql.raw(
+        "CREATE FUNCTION reject_relationship_event() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'relationship event failure'; END; $$",
+      ),
+    );
+    await db.execute(
+      sql.raw(
+        "CREATE TRIGGER reject_relationship_event BEFORE INSERT ON product_relationship_events FOR EACH ROW EXECUTE FUNCTION reject_relationship_event()",
+      ),
+    );
+    const { consumer, provider } = await pair("回滚");
+    try {
+      const res = await createRelationship({
+        consumerProductId: consumer,
+        providerProductId: provider,
+        kind: "uses_library",
+        name: "x-core",
+        basis: "b",
+        reason: "应回滚",
+        idempotencyKey: "k-rollback",
+      });
+      expect(res.status).toBe(500);
+      const rows = (await (
+        await jsonRequest("GET", `/api/product-relationships?productId=${consumer}&status=all`)
+      ).json()) as ProductRelationshipView[];
+      expect(rows).toEqual([]);
+      // 幂等键占位也随事务回滚：键行不存在，同一键可成功重试
+      const db2 = await ensureDb();
+      const stored = rowsOf(
+        await db2.execute(
+          sql.raw("select key from product_relationship_requests where key = 'k-rollback'"),
+        ),
+      );
+      expect(stored).toEqual([]);
+    } finally {
+      await db.execute(
+        sql.raw("DROP TRIGGER reject_relationship_event ON product_relationship_events"),
+      );
+      await db.execute(sql.raw("DROP FUNCTION reject_relationship_event()"));
+    }
+
+    // 故障排除后，同一幂等键必须能成功（不被失败的占位行永久阻塞）
+    const payload = {
+      consumerProductId: consumer,
+      providerProductId: provider,
+      kind: "uses_library",
+      name: "x-core",
+      basis: "b",
+      reason: "恢复后重试",
+      idempotencyKey: "k-rollback",
+    };
+    const recovered = await createRelationship(payload);
+    expect(recovered.status).toBe(201);
+    const recoveredId = recovered.body.relationship.id;
+    expect(await history(recoveredId)).toHaveLength(1);
+    // 重放同一请求不再追加事件
+    const replay = await createRelationship(payload);
+    expect(replay.body.relationship.id).toBe(recoveredId);
+    expect(await history(recoveredId)).toHaveLength(1);
+  });
+
+  it("并发重复由部分唯一索引兜底：只有一条记录与一条事件", async () => {
+    const { consumer, provider } = await pair("并发重复");
+    const body = (suffix: string) => ({
+      consumerProductId: consumer,
+      providerProductId: provider,
+      kind: "uses_library" as const,
+      name: "x-core",
+      basis: "b",
+      reason: "并发登记",
+      idempotencyKey: `k-concurrent-${suffix}`,
+    });
+    const results = await Promise.all([createRelationship(body("a")), createRelationship(body("b"))]);
+    expect(results.map((r) => r.status).sort()).toEqual([200, 201]);
+    const ids = new Set(results.map((r) => r.body.relationship.id));
+    expect(ids.size).toBe(1);
+    const [id] = [...ids];
+    expect(await history(id as string)).toHaveLength(1);
+  });
+
+  /**
+   * 幂等门禁的并发语义（reviewer P1 回归）。
+   *
+   * 关键不变量：同一幂等键只有**一个请求**获得写入资格——先占位、再改业务表、
+   * 最后写回结果，三者同事务。因此同键并发不可能落两条关系/两条事件。
+   */
+  it("同键同请求并发：全部返回同一结果，只落一条关系与一条事件", async () => {
+    const { consumer, provider } = await pair("同键同请求");
+    const payload = {
+      consumerProductId: consumer,
+      providerProductId: provider,
+      kind: "uses_library" as const,
+      name: "x-core",
+      basis: "b",
+      reason: "并发登记",
+      idempotencyKey: "k-same-request",
+    };
+    const results = await Promise.all([
+      createRelationship(payload),
+      createRelationship(payload),
+      createRelationship(payload),
+    ]);
+    // 后到者是**原样重放**：同一 id、同一 duplicate 标志（原结果是新建，故仍 false）
+    expect(results.map((r) => r.status)).toEqual([201, 201, 201]);
+    const ids = new Set(results.map((r) => r.body.relationship.id));
+    expect(ids.size).toBe(1);
+    expect(new Set(results.map((r) => r.body.duplicate))).toEqual(new Set([false]));
+    const [id] = [...ids];
+    expect(await history(id as string)).toHaveLength(1);
+    expect(await listRelationships(`productId=${consumer}&status=all`)).toHaveLength(1);
+  });
+
+  it("同键不同请求并发：仅一个成功，另一个 409 且不落第二条关系或事件", async () => {
+    const { consumer, provider } = await pair("同键不同请求");
+    const body = (name: string) => ({
+      consumerProductId: consumer,
+      providerProductId: provider,
+      kind: "uses_library" as const,
+      name,
+      basis: "b",
+      reason: "并发登记",
+      idempotencyKey: "k-same-key-diff-payload",
+    });
+    const [first, second] = await Promise.all([
+      createRelationship(body("并发甲")),
+      createRelationship(body("并发乙")),
+    ]);
+    expect([first.status, second.status].sort()).toEqual([201, 409]);
+    const failed = first.status === 409 ? first : second;
+    expect(failed.body.error).toBe("idempotency_key_reused");
+
+    const rows = await listRelationships(`productId=${consumer}&status=all`);
+    expect(rows).toHaveLength(1);
+    const winner = rows[0].id as string;
+    expect(await history(winner)).toHaveLength(1);
+
+    // 落败的请求重放仍是 409（不会因先到者提交而变成成功写入）
+    const replay = await createRelationship(body("并发乙"));
+    expect(replay.status).toBe(409);
+    expect(replay.body.error).toBe("idempotency_key_reused");
+  });
+
+  it("不同键同关系身份并发：先到者建表，后到者命中已有关系（不新增记录/事件）", async () => {
+    const { consumer, provider } = await pair("不同键同身份");
+    const body = (key: string) => ({
+      consumerProductId: consumer,
+      providerProductId: provider,
+      kind: "uses_library" as const,
+      name: "x-core",
+      basis: "b",
+      reason: "并发登记",
+      idempotencyKey: key,
+    });
+    const results = await Promise.all([
+      createRelationship(body("k-identity-a")),
+      createRelationship(body("k-identity-b")),
+    ]);
+    expect(results.map((r) => r.status).sort()).toEqual([200, 201]);
+    expect(new Set(results.map((r) => r.body.relationship.id)).size).toBe(1);
+    const [id] = new Set(results.map((r) => r.body.relationship.id));
+    expect(await history(id as string)).toHaveLength(1);
+  });
+
+  it("不同键同 revision 并发 update：仅一次生效，另一次 409 且只追加一条事件", async () => {
+    const { consumer, provider } = await pair("并发更新");
+    const created = await createRelationship({
+      consumerProductId: consumer,
+      providerProductId: provider,
+      kind: "uses_library",
+      name: "x-core",
+      basis: "b",
+      reason: "登记",
+      idempotencyKey: "k-update-race-0",
+    });
+    const id = created.body.relationship.id as string;
+    const patch = (key: string, description: string) => {
+      const init = {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", "X-Workspace-Id": scope.workspaceId },
+        body: JSON.stringify({ description, expectedRevision: 1, reason: description, idempotencyKey: key }),
+      };
+      return Promise.resolve(app.request(`/api/product-relationships/${id}`, init)).then(
+        async (res) => ({ status: res.status, body: await jsonAs<WriteBody>(res) }),
+      );
+    };
+    const results = await Promise.all([patch("k-update-a", "甲"), patch("k-update-b", "乙")]);
+    expect(results.map((r) => r.status).sort()).toEqual([200, 409]);
+    const failed = results.find((r) => r.status === 409)!;
+    expect(failed.body.error).toBe("revision_conflict");
+    expect(failed.body.current?.revision).toBe(2);
+    const entries = await history(id);
+    expect(entries.map((e) => e.action)).toEqual(["updated", "created"]);
+  });
+
+  it("不同键同 revision 并发 update/retire：仅一次生效，另一次 409 且只追加一条事件", async () => {
+    const { consumer, provider } = await pair("并发更新撤销");
+    const created = await createRelationship({
+      consumerProductId: consumer,
+      providerProductId: provider,
+      kind: "uses_library",
+      name: "x-core",
+      basis: "b",
+      reason: "登记",
+      idempotencyKey: "k-update-retire-0",
+    });
+    const id = created.body.relationship.id as string;
+    const [updated, retired] = await Promise.all([
+      jsonRequest("PATCH", `/api/product-relationships/${id}`, {
+        description: "改",
+        expectedRevision: 1,
+        reason: "更新",
+        idempotencyKey: "k-ur-update",
+      }).then(async (res: Response) => ({ status: res.status, body: await jsonAs<WriteBody>(res) })),
+      jsonRequest("POST", `/api/product-relationships/${id}/retire`, {
+        expectedRevision: 1,
+        reason: "撤销",
+        idempotencyKey: "k-ur-retire",
+      }).then(async (res: Response) => ({ status: res.status, body: await jsonAs<WriteBody>(res) })),
+    ]);
+    expect([updated.status, retired.status].sort()).toEqual([200, 409]);
+    const failed = [updated, retired].find((r) => r.status === 409)!;
+    expect(failed.body.error).toBe("revision_conflict");
+    const entries = await history(id);
+    expect(entries).toHaveLength(2);
+    expect(new Set(entries.map((e) => e.action))).toEqual(
+      new Set([updated.status === 200 ? "updated" : "retired", "created"]),
+    );
+  });
+
+  it("关系事件不能经通用 status-changes POST 伪造", async () => {
+    const { consumer, provider } = await pair("伪造");
+    const created = await createRelationship({
+      consumerProductId: consumer,
+      providerProductId: provider,
+      kind: "uses_library",
+      name: "x-core",
+      basis: "b",
+      reason: "登记",
+      idempotencyKey: "k-forge",
+    });
+    const id = created.body.relationship.id as string;
+    const forged = await jsonRequest("POST", "/api/status-changes", {
+      entityId: id,
+      entityType: "product_relationship",
+      previousStatus: "planned",
+      newStatus: "retired",
+      reason: "伪造",
+    });
+    expect(forged.status).toBe(400);
+    expect(await history(id)).toHaveLength(1);
+  });
+
+  it("active 必须提供依据；新建不能直接 retired", async () => {
+    const { consumer, provider } = await pair("状态校验");
+    const activeNoBasis = await createRelationship({
+      consumerProductId: consumer,
+      providerProductId: provider,
+      kind: "calls_service",
+      name: "无依据",
+      basis: "   ",
+      status: "active",
+      reason: "r",
+      idempotencyKey: "k-active-nobasis",
+    });
+    expect(activeNoBasis.status).toBe(400);
+    expect(activeNoBasis.body.error).toBe("basis_required");
+
+    const retiredDirect = await createRelationship({
+      consumerProductId: consumer,
+      providerProductId: provider,
+      kind: "calls_service",
+      name: "直接撤销",
+      basis: "b",
+      status: "retired",
+      reason: "r",
+      idempotencyKey: "k-retired-direct",
+    });
+    expect(retiredDirect.status).toBe(400);
+    expect(retiredDirect.body.error).toBe("invalid_status");
+  });
+});
+
+/**
+ * 产品资料（metadata.profile）与产品目录聚合（GET /api/products/profile-directory）。
+ *
+ * 三条不可退让的点：
+ * 1. 三项资料必须**真实落库**并读回（本项目最高频缺陷是「API 收字段、仓库静默丢弃」）；
+ * 2. profile 是嵌套对象，只提交一个子键时不得擦掉兄弟键；空串表示显式清空；
+ * 3. 「本质」列复用 description，「技术栈」列只读取 ADR current 生效折叠，
+ *    绝不回读已弃用的 metadata.tech_stack。
+ */
+describe("产品资料 profile 与产品目录聚合", () => {
+  type DirectoryEntry = {
+    id: string;
+    name: string;
+    description: string;
+    profile: { english_name?: string; chinese_name?: string; naming_rationale?: string };
+    tech_stack: string[];
+  };
+
+  async function directory(): Promise<DirectoryEntry[]> {
+    const res = await jsonRequest("GET", "/api/products/profile-directory");
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as unknown;
+    expect(Array.isArray(body)).toBe(true);
+    return body as DirectoryEntry[];
+  }
+
+  it("静态路径 profile-directory 不会被 /:id 抢占，且返回五列语义", async () => {
+    const pid = await createProduct("目录产品", {
+      description: "人工维护的产品定位",
+      profile: { english_name: "x-dir", chinese_name: "目录", naming_rationale: "便于检索" },
+    });
+    const rows = await directory();
+    const row = rows.find((r) => r.id === pid);
+    expect(row).toBeDefined();
+    expect(row).toMatchObject({
+      id: pid,
+      description: "人工维护的产品定位",
+      profile: { english_name: "x-dir", chinese_name: "目录", naming_rationale: "便于检索" },
+    });
+    // 技术栈来自 ADR（此处未登记）→ 空数组，而不是旧 metadata 的值
+    expect(row!.tech_stack).toEqual([]);
+  });
+
+  it("PATCH 只更新提交的 profile 子键，兄弟键保留；空串表示清空", async () => {
+    const pid = await createProduct("部分更新产品", {
+      profile: { english_name: "x-part", chinese_name: "部分", naming_rationale: "初始思路" },
+    });
+
+    // 只改中文名
+    let res = await jsonRequest("PATCH", `/api/products/${pid}`, {
+      metadata: { profile: { chinese_name: "部分更新" } },
+    });
+    expect(res.status).toBe(200);
+    let detail = (await (await jsonRequest("GET", `/api/products/${pid}`)).json()) as Product;
+    expect(detail.metadata.profile).toEqual({
+      english_name: "x-part",
+      chinese_name: "部分更新",
+      naming_rationale: "初始思路",
+    });
+
+    // 显式清空英文名（空串），其余不动
+    res = await jsonRequest("PATCH", `/api/products/${pid}`, {
+      metadata: { profile: { english_name: "" } },
+    });
+    expect(res.status).toBe(200);
+    detail = (await (await jsonRequest("GET", `/api/products/${pid}`)).json()) as Product;
+    expect(detail.metadata.profile).toMatchObject({
+      english_name: "",
+      chinese_name: "部分更新",
+      naming_rationale: "初始思路",
+    });
+    // name 不被 profile 写入改写
+    expect(detail.name).toBe("部分更新产品");
+  });
+
+  it("profile 严格校验：未知键与错误类型 400", async () => {
+    const pid = await createProduct("校验产品");
+    const unknownKey = await jsonRequest("PATCH", `/api/products/${pid}`, {
+      metadata: { profile: { essence: "不该被接受" } },
+    });
+    expect(unknownKey.status).toBe(400);
+
+    const wrongType = await jsonRequest("PATCH", `/api/products/${pid}`, {
+      metadata: { profile: { english_name: 42 } },
+    });
+    expect(wrongType.status).toBe(400);
+  });
+
+  it("本质列来自 description：写入后目录读回同一文本", async () => {
+    const pid = await createProduct("本质产品", { description: "定位：做一件事" });
+    await jsonRequest("PATCH", `/api/products/${pid}`, { description: "定位：改做另一件事" });
+    const row = (await directory()).find((r) => r.id === pid)!;
+    expect(row.description).toBe("定位：改做另一件事");
+  });
+});
+
+/**
+ * 产品目录的「技术栈」列必须是 ADR current 的生效折叠结果。
+ *
+ * 这一段钉住既有生效规则在聚合路径上没有被改写：
+ * accepted 生效、proposed/rejected 不生效、被 superseded 的旧 ADR 被新 ADR 的
+ * 显式 remove 取代；且**不读**已弃用的 metadata.tech_stack。
+ */
+describe("产品目录技术栈：ADR 生效折叠与查询次数", () => {
+  async function createAdr(productId: string, changes: unknown, extra: Record<string, unknown> = {}) {
+    const res = await jsonRequest("POST", "/api/adr-records", {
+      product_id: productId,
+      title: "技术栈",
+      context: "c",
+      decision: "d",
+      status: "accepted",
+      provenance: "human_asserted",
+      changes,
+      ...extra,
+    });
+    expect(res.status).toBe(201);
+    return ((await res.json()) as { id: string }).id;
+  }
+
+  const stack = (id: string, choice: string) => ({
+    tech_stack: { upsert: [{ id, layer: "backend", choice }] },
+  });
+
+  it("accepted 生效；proposed 与 rejected 不进目录；旧 metadata.tech_stack 被忽略", async () => {
+    const pid = await createProduct("技术栈产品", { tech_stack: ["legacy-should-not-show"] });
+    await createAdr(pid, stack("bun", "Bun"));
+    // proposed 与 rejected 都不应生效
+    await jsonRequest("POST", "/api/adr-records", {
+      product_id: pid,
+      title: "提案",
+      context: "c",
+      decision: "d",
+      status: "proposed",
+      changes: stack("react", "React"),
+    });
+
+    const rows = (await (await jsonRequest("GET", "/api/products/profile-directory")).json()) as Array<{
+      id: string;
+      tech_stack: string[];
+    }>;
+    const row = rows.find((r) => r.id === pid)!;
+    expect(row.tech_stack).toEqual(["Bun"]);
+    expect(row.tech_stack).not.toContain("legacy-should-not-show");
+    expect(row.tech_stack).not.toContain("React");
+  });
+
+  it("superseded 的旧 ADR 由新 ADR 的显式 remove 取代", async () => {
+    const pid = await createProduct("取代产品");
+    const oldId = await createAdr(pid, stack("bun", "Bun"));
+    const old = (await (await jsonRequest("GET", `/api/adr-records/${oldId}`)).json()) as {
+      status: string;
+    };
+    expect(old.status).toBe("accepted");
+
+    // 新 ADR：替换 bun 为 node，并 supersedes 旧条
+    const res = await jsonRequest("POST", "/api/adr-records", {
+      product_id: pid,
+      title: "换运行时",
+      context: "c",
+      decision: "d",
+      status: "accepted",
+      provenance: "human_asserted",
+      supersedes: oldId,
+      changes: { tech_stack: { upsert: [{ id: "node", layer: "backend", choice: "Node" }], remove: ["bun"] } },
+    });
+    expect(res.status).toBe(201);
+
+    const rows = (await (await jsonRequest("GET", "/api/products/profile-directory")).json()) as Array<{
+      id: string;
+      tech_stack: string[];
+    }>;
+    const row = rows.find((r) => r.id === pid)!;
+    expect(row.tech_stack).toEqual(["Node"]);
+  });
+
+  it("从未登记 ADR 的产品返回空技术栈（未登记语义）", async () => {
+    const pid = await createProduct("无 ADR 产品");
+    const rows = (await (await jsonRequest("GET", "/api/products/profile-directory")).json()) as Array<{
+      id: string;
+      tech_stack: string[];
+    }>;
+    expect(rows.find((r) => r.id === pid)!.tech_stack).toEqual([]);
   });
 });

@@ -3,6 +3,7 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { api } from '@/lib/api/client';
 import { toApiError } from '@/lib/api/error';
+import { scopedKey, useQueryScope } from '@/lib/api/query-keys';
 import type { Provenance } from '@x-cartographer/shared';
 
 /**
@@ -36,8 +37,9 @@ export interface UpsertSystemModuleInput {
 
 /** 按产品拉模块目录（深树 GET /api/products/:id 不含 modules，必须单独拉） */
 export function useSystemModules(productId: string) {
+  const scope = useQueryScope();
   return useQuery({
-    queryKey: ['system-modules', productId],
+    queryKey: scopedKey(scope, 'system-modules', productId),
     // 响应类型由 hc 从服务端路由推断（同一仓库、同一 tsc 校验），无需再断言；
     // Array.isArray 只兜底非数组的错误体路径。
     queryFn: async () => {
@@ -46,7 +48,7 @@ export function useSystemModules(productId: string) {
       const data = await res.json();
       return Array.isArray(data) ? data : [];
     },
-    enabled: !!productId,
+    enabled: Boolean(scope.workspaceId) && (!!productId),
   });
 }
 

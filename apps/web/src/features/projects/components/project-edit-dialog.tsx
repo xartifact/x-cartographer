@@ -1,5 +1,6 @@
 "use client";
 import { useFormDraft } from "@/lib/hooks/use-form-draft";
+import { useWorkspaceReadOnly } from "@/features/workspaces/lib/use-workspaces";
 
 /**
  * 产品编辑对话框组件
@@ -30,7 +31,6 @@ import { toast } from "sonner";
 interface EditFormData {
   name: string;
   description: string;
-  tags: string;
   workspace_dir: string;
 }
 
@@ -41,7 +41,8 @@ function projectToFormData(project: Product): EditFormData {
   return {
     name: project.name,
     description: project.description || "",
-    tags: project.metadata?.tech_stack?.join(", ") || "",
+    // 技术栈不再由此处维护：权威来源是 ADR current（架构页）。
+    // 既废弃的 metadata.tech_stack 既不读也不写，避免与 ADR 形成第二个事实源。
     workspace_dir: project.settings?.workspace_dir || "",
   };
 }
@@ -105,6 +106,9 @@ export function ProjectEditDialog({
   /**
    * 处理表单提交
    */
+  /** 归档空间整域只读：保存停用（服务端仍会 403 workspace_archived） */
+  const { readOnly } = useWorkspaceReadOnly();
+
   const handleSubmit = async () => {
     if (!validateForm()) {
       return;
@@ -112,17 +116,11 @@ export function ProjectEditDialog({
 
     setIsLoading(true);
     try {
-      const techStack = formData.tags
-        .split(",")
-        .map((t) => t.trim())
-        .filter(Boolean);
-
       await updateProject(project.id, {
         name: formData.name.trim(),
         description: formData.description.trim() || undefined,
-        metadata: {
-          tech_stack: techStack,
-        },
+        // 不发送 metadata：profile 三键与 tags 都由各自入口维护，
+        // 这里整体省略可确保编辑名称/描述/路径不会改写它们
         settings: {
           workspace_dir: formData.workspace_dir.trim() || undefined,
         },
@@ -157,7 +155,7 @@ export function ProjectEditDialog({
             <FolderOpen className="h-5 w-5" />
             编辑产品
           </DialogTitle>
-          <DialogDescription>修改产品名称、描述、技术栈标签和工作空间路径</DialogDescription>
+          <DialogDescription>修改产品名称、描述和工作空间路径</DialogDescription>
         </DialogHeader>
 
         <div className="space-y-4 pt-4">
@@ -191,16 +189,11 @@ export function ProjectEditDialog({
           </div>
 
           <div className="space-y-2">
-            <Label htmlFor="edit-tags">技术栈标签</Label>
-            <Input
-              id="edit-tags"
-              placeholder="React, TypeScript, Node.js（用逗号分隔）"
-              value={formData.tags}
-              onChange={(e) => setFormData((prev) => ({ ...prev, tags: e.target.value }))}
-            />
-            <p className="text-xs text-muted-foreground">用逗号分隔多个标签</p>
+            <Label>技术栈</Label>
+            <p className="text-xs text-muted-foreground">
+              技术栈在架构页维护（来自该产品 ADR 的生效设置），此处只读。
+            </p>
           </div>
-
           <div className="space-y-2">
             <Label htmlFor="edit-workspace-dir">源代码工作空间</Label>
             <Input
@@ -223,7 +216,11 @@ export function ProjectEditDialog({
           <Button variant="outline" onClick={formDraft.requestClose} disabled={isLoading}>
             取消
           </Button>
-          <Button onClick={handleSubmit} disabled={isLoading}>
+          <Button
+            onClick={handleSubmit}
+            disabled={isLoading || readOnly}
+            title={readOnly ? "当前工作空间已归档（只读），不能保存" : undefined}
+          >
             {isLoading ? "保存中..." : "保存"}
           </Button>
         </DialogFooter>

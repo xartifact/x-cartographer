@@ -4,10 +4,20 @@
 import { Hono } from 'hono';
 import { zValidator } from '@hono/zod-validator';
 import { z } from 'zod';
-import { generateShortId } from '@x-cartographer/db';
-import { MilestoneRepository, StatusChangeRepository } from '@x-cartographer/db';
-import { type CreateMilestoneDTO, type UpdateMilestoneDTO } from '@x-cartographer/shared';
+import {
+  generateShortId,
+  MilestoneRepository,
+  StatusChangeRepository,
+  productIdOfMilestone,
+  workspaceOfProduct,
+} from '@x-cartographer/db';
+import {
+  WORKSPACE_ERROR_CODES,
+  type CreateMilestoneDTO,
+  type UpdateMilestoneDTO,
+} from '@x-cartographer/shared';
 import { recordConstraintWrite } from '../lib/constraint-ledger';
+import { requireWorkspace, scopeOf, workspaceError, type ScopeEnv } from '../middleware/workspace-scope';
 
 const milestoneStatusSchema = z.enum(['planned', 'active', 'completed']);
 
@@ -58,17 +68,24 @@ function toJson(m: {
   };
 }
 
-export const milestonesRoutes = new Hono()
-  // GET /api/milestones?productId=
+export const milestonesRoutes = new Hono<ScopeEnv>()
+  .use('*', requireWorkspace())
+  // GET /api/milestones?productId= —— 父产品必须先落本 scope
   .get('/', async (c) => {
+    const workspaceId = scopeOf(c);
     const productId = c.req.query('productId');
     if (!productId) return c.json({ error: 'productId required' }, 400);
+    if ((await workspaceOfProduct(productId)) !== workspaceId) return c.json([]);
     const milestones = await milestoneRepo.findByProductId(productId);
     return c.json(milestones.map(toJson));
   })
   // POST /api/milestones
   .post('/', zValidator('json', createMilestoneSchema), async (c) => {
+    const workspaceId = scopeOf(c);
     const input = c.req.valid('json');
+    if ((await workspaceOfProduct(input.product_id)) !== workspaceId) {
+      return workspaceError(c, WORKSPACE_ERROR_CODES.MISMATCH, '目标产品不在当前工作空间', 403);
+    }
     const id = await generateShortId('milestone');
     // 显式映射到 snake_case DTO：仓库按 dto.product_id / dto.target_date 读取，
     // 声明清楚契约，字段增删不再依赖 schema 与 DTO 同名（同 dev-tasks PATCH 范式）。
@@ -92,8 +109,14 @@ export const milestonesRoutes = new Hono()
   })
   // PATCH /api/milestones/:id
   .patch('/:id', zValidator('json', updateMilestoneSchema), async (c) => {
+    const workspaceId = scopeOf(c);
     const id = c.req.param('id');
     const input = c.req.valid('json');
+    const ownerProduct = await productIdOfMilestone(id);
+    if (!ownerProduct) return c.json({ error: 'milestone not found' }, 404);
+    if ((await workspaceOfProduct(ownerProduct)) !== workspaceId) {
+      return workspaceError(c, WORKSPACE_ERROR_CODES.MISMATCH, '目标版本不在当前工作空间', 403);
+    }
     // 显式映射到 snake_case DTO（reason 只入账本，不落 milestones 表）
     const dto: UpdateMilestoneDTO = {
       name: input.name,
@@ -124,8 +147,14 @@ export const milestonesRoutes = new Hono()
     }
     return c.json({ success: true });
   })
-  // DELETE /api/milestones/:id
+  // DELETE /api/milestones/:id —— 仅本空间
   .delete('/:id', async (c) => {
-    await milestoneRepo.delete(c.req.param('id'));
+    const workspaceId = scopeOf(c);
+    const id = c.req.param('id');
+    const ownerProduct = await productIdOfMilestone(id);
+    if (ownerProduct && (await workspaceOfProduct(ownerProduct)) !== workspaceId) {
+      return workspaceError(c, WORKSPACE_ERROR_CODES.MISMATCH, '目标版本不在当前工作空间', 403);
+    }
+    await milestoneRepo.delete(id);
     return c.json({ success: true });
   });

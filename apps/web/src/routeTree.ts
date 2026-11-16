@@ -23,6 +23,10 @@ import { StoriesRoutePage } from './routes/products/$productId.stories';
 import { UserTasksRoutePage } from './routes/products/$productId.user-tasks';
 import { SystemModulesRoutePage } from './routes/products/$productId.modules';
 import { ConstitutionRoutePage } from './routes/products/$productId.constitution';
+import { PortfolioRoutePage } from './routes/portfolio';
+import { ProductRelationshipsRoutePage } from './routes/products/$productId.relationships';
+import { ProductConsumersRoutePage } from './routes/products/$productId.consumers';
+import { WorkspacesPage } from './routes/workspaces';
 export interface RouterContext {
   queryClient: QueryClient;
 }
@@ -44,6 +48,13 @@ const settingsRoute = createRoute({
   component: SettingsPage,
 });
 
+/** 工作空间设置：创建/改名/归档/解归档/删除（无产品也可进入） */
+const workspacesRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/workspaces',
+  component: WorkspacesPage,
+});
+
 const activeRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/active',
@@ -54,6 +65,16 @@ const projectsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/products',
   component: ProjectsPage,
+});
+
+/**
+ * 产品组合：全局入口，必须挂在 root 下（不依赖当前产品）。
+ * 放在 /products/$productId 之下会让未选择产品时无法进入。
+ */
+const portfolioRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/portfolio',
+  component: PortfolioRoutePage,
 });
 
 // ─── 项目嵌套路由（layout + 子页）────────────────────────
@@ -123,13 +144,29 @@ const projectConstitutionRoute = createRoute({
   component: ConstitutionRoutePage,
 });
 
+/** 单产品双向入口：使用的能力 / 提供给其他产品（复用同一列表与 Sheet） */
+const projectRelationshipsRoute = createRoute({
+  getParentRoute: () => projectLayoutRoute,
+  path: '/relationships',
+  component: ProductRelationshipsRoutePage,
+});
+
+/** 变更前复核：从提供方视角查直接使用方（只读，TASK-1224） */
+const projectConsumersRoute = createRoute({
+  getParentRoute: () => projectLayoutRoute,
+  path: '/consumers',
+  component: ProductConsumersRoutePage,
+});
+
 
 // ─── 路由树 ──────────────────────────────────────────────
 const routeTree = rootRoute.addChildren([
   indexRoute,
   settingsRoute,
   activeRoute,
+  workspacesRoute,
   projectsRoute,
+  portfolioRoute,
   projectLayoutRoute.addChildren([
     projectOverviewRoute,
     projectStoryMapRoute,
@@ -141,6 +178,8 @@ const routeTree = rootRoute.addChildren([
     projectUserTasksRoute,
     projectModulesRoute,
     projectConstitutionRoute,
+    projectRelationshipsRoute,
+    projectConsumersRoute,
   ]),
 ]);
 

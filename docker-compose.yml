@@ -4,9 +4,13 @@
 #   docker compose up -d --build
 services:
   x-cartographer:
-    # 当前：本地已 load 的镜像（x-cartographer:test）。CI 发布 ghcr 后切回：
-    #   image: ghcr.io/xartifact/x-cartographer:${IMAGE_TAG:-latest}
-    image: x-cartographer:${IMAGE_TAG:-test}
+    # 镜像引用。两种用法：
+    #   IMAGE_TAG=latest                      按 tag（可变：alpha 会被下次构建覆盖）
+    #   IMAGE_REF=ghcr.io/…@sha256:…          按 digest（不可变，推荐用于部署与回滚）
+    #
+    # IMAGE_REF 优先：digest 是「这次构建的产物」的唯一定位符，不受 tag 覆盖影响。
+    # 留空时回落到 IMAGE_TAG，便于本地开发。
+    image: ${IMAGE_REF:-ghcr.io/xartifact/x-cartographer:${IMAGE_TAG:-latest}}
     container_name: x-cartographer
     restart: always
     env_file: .env

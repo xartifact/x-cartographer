@@ -13,6 +13,8 @@ import {
   FileText,
   Boxes,
   ShieldCheck,
+  ShieldAlert,
+  Share2,
 } from "lucide-react";
 import { Button } from "@x-cartographer/ui";
 import { cn } from "@/lib/utils";
@@ -74,6 +76,18 @@ const defaultProjectNavItems: ProjectNavProps["items"] = [
     label: "模块",
     href: "/products/[id]/modules",
     icon: Boxes,
+  },
+  {
+    id: "relationships",
+    label: "协作关系",
+    href: "/products/[id]/relationships",
+    icon: Share2,
+  },
+  {
+    id: "consumers",
+    label: "变更复核",
+    href: "/products/[id]/consumers",
+    icon: ShieldAlert,
   },
   {
     id: "constitution",
@@ -160,6 +174,12 @@ export function ProjectNav({
           { name: "执行交付", ids: ["tasks", "roadmap"] },
           { name: "架构决策", ids: ["constitution", "modules"] },
           { name: "数据浏览", ids: ["data"] },
+          /**
+           * 产品协作：维护视图「协作关系」与只读复核视图「变更复核」同组。
+           * 只配置 items 而不列入任何 group.ids 的项不会被渲染——此前 relationships
+           * 正因此不可发现；两个入口必须成组出现，否则又一个入口会静默消失。
+           */
+          { name: "产品协作", ids: ["relationships", "consumers"] },
         ].map((group) => {
           const entries =
             items?.filter((item) => !item.hidden && group.ids.includes(item.id ?? "")) ?? [];

@@ -1,5 +1,6 @@
 "use client";
 import { useFormDraft } from "@/lib/hooks/use-form-draft";
+import { useWorkspaceReadOnly } from "@/features/workspaces/lib/use-workspaces";
 
 /**
  * 产品创建对话框组件
@@ -29,7 +30,6 @@ import { toast } from "sonner";
 interface CreateFormData {
   name: string;
   description: string;
-  tags: string;
   workspace_dir: string;
 }
 
@@ -46,6 +46,14 @@ export function ProjectCreateDialog({
   onSuccess: (projectId: string) => void;
 }) {
   const { createProject } = useProjectActions();
+  /**
+   * 只读防御（归档空间整域只读）。
+   *
+   * 页头已禁用入口，但对话框自身也判断一次：`open` 可以由 URL 状态、测试或未来其它
+   * 入口触发，把「是否可写」只放在调用方，等于给每条新入口留一个缺口。
+   * 服务端最终仍会 403 workspace_archived；这里禁止的是让用户白填一遍表单。
+   */
+  const { readOnly } = useWorkspaceReadOnly();
 
   const [isLoading, setIsLoading] = useState(false);
 
@@ -53,7 +61,6 @@ export function ProjectCreateDialog({
   const [formData, setFormData] = useState<CreateFormData>({
     name: "",
     description: "",
-    tags: "",
     workspace_dir: "",
   });
   const [errors, setErrors] = useState<Record<string, string>>({});
@@ -91,6 +98,14 @@ export function ProjectCreateDialog({
    * 处理表单提交
    */
   const handleSubmit = async () => {
+    if (readOnly) {
+      // 不在只读空间发起写请求：给出可读原因而不是等 403
+      setErrors((prev) => ({
+        ...prev,
+        submit: "当前工作空间已归档（只读），不能创建产品；请先在「工作空间」页解除归档。",
+      }));
+      return;
+    }
     if (!validateForm()) {
       return;
     }
@@ -100,10 +115,6 @@ export function ProjectCreateDialog({
       const project = await createProject({
         name: formData.name.trim(),
         description: formData.description.trim() || undefined,
-        tech_stack: formData.tags
-          .split(",")
-          .map((t) => t.trim())
-          .filter(Boolean),
         workspace_dir: formData.workspace_dir.trim() || undefined,
       });
 
@@ -126,7 +137,6 @@ export function ProjectCreateDialog({
     setFormData({
       name: "",
       description: "",
-      tags: "",
       workspace_dir: "",
     });
     setErrors({});
@@ -182,14 +192,10 @@ export function ProjectCreateDialog({
           </div>
 
           <div className="space-y-2">
-            <Label htmlFor="tags">技术栈标签</Label>
-            <Input
-              id="tags"
-              placeholder="React, TypeScript, Node.js（用逗号分隔）"
-              value={formData.tags}
-              onChange={(e) => setFormData((prev) => ({ ...prev, tags: e.target.value }))}
-            />
-            <p className="text-xs text-muted-foreground">用逗号分隔多个标签</p>
+            <Label>技术栈</Label>
+            <p className="text-xs text-muted-foreground">
+              技术栈在架构页维护（来自该产品 ADR 的生效设置）。创建后到该产品架构页登记。
+            </p>
           </div>
 
           <div className="space-y-2">
@@ -212,11 +218,22 @@ export function ProjectCreateDialog({
           </div>
         </div>
 
+        {readOnly && (
+          <p role="alert" className="text-sm text-destructive">
+            当前工作空间已归档（只读），不能创建产品；请先在「工作空间」页解除归档。
+          </p>
+        )}
+        {errors.submit && (
+          <p role="alert" className="text-sm text-destructive">
+            {errors.submit}
+          </p>
+        )}
+
         <DialogFooter>
           <Button variant="outline" onClick={handleClose} disabled={isLoading}>
             取消
           </Button>
-          <Button onClick={handleSubmit} disabled={isLoading}>
+          <Button onClick={handleSubmit} disabled={isLoading || readOnly}>
             {isLoading ? "创建中..." : "创建"}
           </Button>
         </DialogFooter>

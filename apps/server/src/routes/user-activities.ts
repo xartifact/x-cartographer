@@ -20,25 +20,39 @@ const updateUserActivitySchema = z.object({
   order: z.number().optional(),
 });
 
-import { generateShortId } from '@x-cartographer/db';
+import { generateShortId, productIdOfActivity, workspaceOfProduct } from '@x-cartographer/db';
 import { recordConstraintWrite } from '../lib/constraint-ledger';
+import { requireWorkspace, scopeOf, workspaceError, type ScopeEnv } from '../middleware/workspace-scope';
+import { WORKSPACE_ERROR_CODES } from '@x-cartographer/shared';
 
 const userActivityRepo = new UserActivityRepository();
 
-export const userActivitiesRoutes = new Hono()
-  // GET /api/user-activities?productId=
+export const userActivitiesRoutes = new Hono<ScopeEnv>()
+  .use('*', requireWorkspace())
+  // GET /api/user-activities?productId= —— 只返回本空间产品的活动
   .get('/', async (c) => {
+    const workspaceId = scopeOf(c);
     const productId = c.req.query('productId');
     if (!productId) return c.json({ error: 'productId required' }, 400);
+    // 父 ID 必须先在本 scope 内：跨空间返回空数组，不泄露该产品存在
+    if ((await workspaceOfProduct(productId)) !== workspaceId) return c.json([]);
     return c.json(await userActivityRepo.findByProductId(productId));
   })
-  // GET /api/user-activities/:id
+  // GET /api/user-activities/:id —— 跨空间 200 + null
   .get('/:id', async (c) => {
-    return c.json(await userActivityRepo.findById(c.req.param('id')));
+    const workspaceId = scopeOf(c);
+    const activityId = c.req.param('id');
+    const productId = await productIdOfActivity(activityId);
+    if (!productId || (await workspaceOfProduct(productId)) !== workspaceId) return c.json(null);
+    return c.json(await userActivityRepo.findById(activityId));
   })
   // POST /api/user-activities
   .post('/', zValidator('json', createUserActivitySchema), async (c) => {
+    const workspaceId = scopeOf(c);
     const input = c.req.valid('json');
+    if ((await workspaceOfProduct(input.productId)) !== workspaceId) {
+      return workspaceError(c, WORKSPACE_ERROR_CODES.MISMATCH, '目标产品不在当前工作空间', 403);
+    }
     const id = await generateShortId('userActivity');
     await userActivityRepo.create(id, {
       product_id: input.productId,
@@ -60,10 +74,17 @@ export const userActivitiesRoutes = new Hono()
   })
   // PATCH /api/user-activities/:id
   .patch('/:id', zValidator('json', updateUserActivitySchema), async (c) => {
+    const workspaceId = scopeOf(c);
+    const activityId = c.req.param('id');
+    const ownerProduct = await productIdOfActivity(activityId);
+    if (!ownerProduct) return c.json({ success: true }); // 幂等：不存在同样 200
+    if ((await workspaceOfProduct(ownerProduct)) !== workspaceId) {
+      return workspaceError(c, WORKSPACE_ERROR_CODES.MISMATCH, '目标活动不在当前工作空间', 403);
+    }
     const input = c.req.valid('json');
     // 显式映射到 UpdateUserActivityDTO：不再直接透传 zod 输出，
     // schema 增字段时不会绕过仓库的字段契约静默落到 updateData。
-    await userActivityRepo.update(c.req.param('id'), {
+    await userActivityRepo.update(activityId, {
       name: input.name,
       description: input.description,
       order: input.order,
@@ -72,6 +93,12 @@ export const userActivitiesRoutes = new Hono()
   })
   // DELETE /api/user-activities/:id
   .delete('/:id', async (c) => {
-    await userActivityRepo.delete(c.req.param('id'));
+    const workspaceId = scopeOf(c);
+    const activityId = c.req.param('id');
+    const ownerProduct = await productIdOfActivity(activityId);
+    if (ownerProduct && (await workspaceOfProduct(ownerProduct)) !== workspaceId) {
+      return workspaceError(c, WORKSPACE_ERROR_CODES.MISMATCH, '目标活动不在当前工作空间', 403);
+    }
+    await userActivityRepo.delete(activityId);
     return c.json({ success: true });
   });

@@ -1,6 +1,8 @@
 import fs from "fs";
 import { AGENT_CLAIM_DDL } from "./agent-claim-ddl";
 import { ADR_REVIEW_DDL } from "./adr-review-ddl";
+import { PRODUCT_RELATIONSHIP_DDL } from "./product-relationship-ddl";
+import { WORKSPACE_DDL } from "./workspace-ddl";
 import { PGlite } from "@electric-sql/pglite";
 import { drizzle as drizzlePglite } from "drizzle-orm/pglite";
 import { drizzle as drizzlePostgres } from "drizzle-orm/postgres-js";
@@ -156,6 +158,9 @@ const TABLE_SQLS = [
   )`,
   ...ADR_REVIEW_DDL,
   ...AGENT_CLAIM_DDL,
+  ...PRODUCT_RELATIONSHIP_DDL,
+  // 工作空间/产品族/证据 scope 投影（0013）：运行时与 migrate-schema 共用同一份 DDL
+  ...WORKSPACE_DDL,
   `CREATE TABLE IF NOT EXISTS "app_settings" (
     "key" text PRIMARY KEY NOT NULL,
     "value" text NOT NULL,

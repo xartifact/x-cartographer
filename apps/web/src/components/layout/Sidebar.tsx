@@ -14,6 +14,7 @@ import { useProducts } from "@/lib/api/hooks";
 import { cn } from "@/lib/utils";
 import { SidebarProps, NavItem } from "./types";
 import { projectNavItems } from "./navigation";
+import { WorkspaceSwitcher } from "@/features/workspaces/components/workspace-switcher";
 
 /** 生成产品作用域导航项（[id] 占位 → 实际产品 id） */
 function projectScopedItems(projectId: string): NavItem[] {
@@ -138,6 +139,9 @@ export function Sidebar({
             {collapsed ? <ChevronRight className="h-4 w-4" /> : <ChevronLeft className="h-4 w-4" />}
           </Button>
         </div>
+
+        {/* 工作空间：侧栏纵向列表（含产品计数与新建入口），折叠时只留顶栏选择器 */}
+        {!collapsed && <WorkspaceSwitcher variant="sidebar" className="px-2 pb-2" />}
 
         {/* 导航菜单 */}
         <nav className="flex-1 px-3 space-y-1">

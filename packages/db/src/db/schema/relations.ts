@@ -6,12 +6,36 @@ import { userStories } from './user-stories';
 import { milestones } from './milestones';
 import { devTasks } from './dev-tasks';
 import { adrRecords } from './adr-records';
+import { productRelationships, productRelationshipEvents } from './product-relationships';
 
 export const productsRelations = relations(products, ({ many }) => ({
   userActivities: many(userActivities),
   milestones: many(milestones),
   adrRecords: many(adrRecords),
 }));
+export const productRelationshipsRelations = relations(productRelationships, ({ one, many }) => ({
+  consumer: one(products, {
+    fields: [productRelationships.consumerProductId],
+    references: [products.id],
+    relationName: 'relationship_consumer',
+  }),
+  provider: one(products, {
+    fields: [productRelationships.providerProductId],
+    references: [products.id],
+    relationName: 'relationship_provider',
+  }),
+  events: many(productRelationshipEvents),
+}));
+
+export const productRelationshipEventsRelations = relations(
+  productRelationshipEvents,
+  ({ one }) => ({
+    relationship: one(productRelationships, {
+      fields: [productRelationshipEvents.relationshipId],
+      references: [productRelationships.id],
+    }),
+  }),
+);
 
 export const userActivitiesRelations = relations(userActivities, ({ one, many }) => ({
   product: one(products, {
