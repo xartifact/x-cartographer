@@ -12,12 +12,24 @@ X-Cartographer 是一个 AI-Native 的研发需求与任务管理工具：以用
 ## 命令
 
 ```bash
+# 工作空间（隔离边界；docs/design/workspaces-implementation-contract.md）
+xcart workspace list                     # 全部空间 + 计数；* 标出当前选择（免 scope）
+xcart workspace use <id>                 # 为当前 server 持久选择（仅此命令写配置）
+xcart workspace current                  # 当前生效 scope 及来源（flag/env/config）
+xcart family list [--include-archived]   # 当前空间的产品族（需 scope）
+
 xcart product list                       # 所有产品（id/name/description/活动数）
 xcart project info --id <productId>      # 单个产品详情（含活动 + 版本）
 xcart activity list --product <productId>    # 某产品的所有活动（journey 为 deprecated alias）
 xcart milestone list --project <productId>   # 某产品的所有版本
 xcart overview --project <productId>     # 产品总览：活动/故事/任务数、完成情况、状态分布、宪法计数
-xcart context export <productId>         # 导出全景 Markdown（含技术宪法节：技术栈/架构原则/模块目录）
+xcart context export <productId>         # 导出全景 Markdown（含技术宪法节 + 直接协作关系节）
+xcart relation list [--product <id>] [--direction outgoing|incoming|both] [--status active|planned|retired|all]
+                                         # 产品协作关系（能力供需）；缺省 active
+xcart relation info <id>                 # 单条关系；未知 id 报可读错误
+xcart product consumers <productId>      # 变更前复核：该产品作为提供方的直接使用方（active 分组、planned 单列、retired 不出现）
+                                         # 一跳；同使用方多条关系归并但保留每条 ID/kind/name/basis；
+                                         # JSON 保留 {product_id,depth:1,consumers[],planned_consumers[],note,queried_at}
 xcart adr current --project <productId>  # 当前生效技术宪法全文（原则/技术栈/模块）——了解技术基线
 xcart trace <story|module|adr> <id>       # 约束追溯链：意图→结构→规矩→实现（纯读）
 xcart skill list | install [--dir <p>]    # 列出/安装 skills/*.SKILL.md 到 agent 目录
@@ -34,14 +46,36 @@ xcart skill list | install [--dir <p>]    # 列出/安装 skills/*.SKILL.md 到 
 - 服务地址：优先写 `~/.config/xcart/config.toml` 的 `server = "<url>"`；`--server <url>` 可单次覆盖，其后才是环境变量 `XCART_API_URL` 与默认值。旧 `~/.config/xcart/config` 的 key=value 文件在首次运行时自动迁移为 TOML，旧文件保留。
 - 输出：加 `--format json` 获得可解析 JSON（脚本/agent 解析推荐）；默认 table。
 
+## 工作空间 scope（MUST，2026-11 起强制）
+
+**每条业务命令都必须在工作空间内执行。** 解析顺序：`--workspace` > `XCART_WORKSPACE_ID` > 配置文件（按 server 分区）。
+
+```bash
+xcart workspace list                       # 先发现：拿到 workspace id
+xcart workspace use WS-001                 # 为该 server 持久选择（用户主动命令才写配置）
+xcart product list --workspace WS-001      # 或单次显式指定 / export XCART_WORKSPACE_ID=WS-001
+```
+
+- **没有 scope 就本地失败**，不会返回跨空间数据、不会按 product id 反推归属、也没有「全部空间」回退。看到 `需要工作空间 scope` 就按提示三选一，不要试图绕过。
+- **旧网关**（不支持 workspace，`GET /api/workspaces` 404）会报 `workspace_scope_unsupported`。这是版本不支持：升级网关或换 `--server`，**不要**期待 CLI 在无 scope 下继续工作。
+- **豁免范围的只有 workspace 管理命令**（list/info/create/use/current/rename/archive/restore/delete）。`family` 一律需要 scope。
+- **切 server 不会沿用旧选择**：配置里的选择按 server URL 分区，换 server 后需重新 `workspace use`。
+- **换归属空间只能走迁移**：`product update` 不能改 workspace（会本地拒绝）；用 `transfer preflight` → `transfer commit`（提交必须显式列出完整闭包）。
+
 ## 典型工作流
 
 1. **发现产品**：`xcart product list` → 选中目标 `productId`。
 2. **理解结构**：`xcart project info --id <id>` 查看活动布局；`xcart activity list` / `xcart milestone list` 加深。
 3. **了解技术基线**：`xcart overview` 看宪法计数（`constitution.principles_count`/`must_principles_count`）→ 有原则时用 `xcart adr current --product <id>` 看全文；`[MUST]` 级直接约束后续实现。
-4. **提供评审上下文**：`xcart context export <productId>`（Markdown）→ 直接粘贴给 LLM；导出内容已含技术宪法节，无需另外拼接。
+4. **提供评审上下文**：`xcart context export <productId>`（Markdown）→ 直接粘贴给 LLM；导出内容已含技术宪法节与**直接协作关系节**（active / planned 分组，一跳，对端只给摘要），无需另外拼接。
 5. **追溯某条约束的来龙去脉**：`xcart trace <story|module|adr> <id>` 输出四段链（意图→结构→规矩→实现）——比逐个命令拼装快，且是「这条需求被哪些约束管着、落在哪些模块、由哪些任务实现」的主路径。
 6. **机械读取**：所有命令加 `--format json` 以 JSON 解析。
+7. **协作关系（读）**：`xcart relation list --product <id>` 看本产品的能力供需（缺省 active；`--status all` 放开）；`xcart relation info <id>` 看单条用途与依据。导出给外部 LLM 时用 `context export`，`product_relationships` 已含一跳直接关系与对端摘要——**不要**再逐个产品递归导出，也不要因为列表为空就断言「无依赖」。
+
+8. **变更前复核（提供方视角）**：改动共享库/服务/数据前，用 `xcart product consumers <productId>` 查「谁登记了使用我」。结果分 `consumers`（当前在使用）与 `planned_consumers`（计划采用，不属于当前使用方），retired 关系不出现；每个使用方列出全部命中关系（ID、类型、协作名称、依据、来源），这就是复核理由本身。
+   - **只查一跳**：不推导传递影响，也不自动通知或创建任务；确需改动后，在各产品自己的故事地图里登记需求。
+   - **空结果 = 登记范围内无匹配**，不是「无影响」：未登记的协作不在这套数据里，接口、版本与环境信息同样缺失。命令输出的 `note` 就是这个边界说明，转述时不要改写为「已确认无影响」。
+   - 结果只是**候选复核对象**：语义裁决（这条依据是否仍然成立）由人或外部 Agent 完成，服务端只做已登记关系的确定性筛选。
 
 ## Agent 端到端交付顺序（MUST）
 
@@ -57,6 +91,23 @@ xcart skill list | install [--dir <p>]    # 列出/安装 skills/*.SKILL.md 到 
 > **保持本 skill 为最新**：skill 是 Agent 的唯一入口（P5），但副本可能落后于仓库源
 > `skills/`。`xcart skill list` 查看已安装路径；`xcart skill install` 从源重新同步
 > （默认装到 `~/.agents/skills`，`--dir <path>` 指定其他目录）。
+
+## 维护协作关系（写）
+
+```bash
+xcart relation create --consumer <id> --provider <id> --kind uses_library|calls_service|consumes_data \
+  --name <n> --basis <依据> --reason <r> [--description] [--status planned|active] [--provenance human_asserted|agent_inferred|imported]
+xcart relation update <id> --expected-revision <n> --reason <r> [--description] [--basis] [--status active]
+xcart relation retire <id> --expected-revision <n> --reason <r>
+```
+
+- **方向唯一**：消费者 → 提供者，表示能力依赖；数据/消息实际流向写进 `--description`。
+- **kind 必须具体**：「集成」不是类型；机制不明时先不要登记，或只登记 `planned`。
+- **状态与来源是两条轴**：新建缺省 `planned`；`--status active` 表示维护者声明当前在用，此时 `--basis` 必填。不要因为描述里有「已接入」就写 active，也不要自动把 `provenance` 当成审批状态。
+- **幂等键**：写命令在**发送请求前**就往 stderr 打一行 `xcart idempotency_key=<key>`（`generated` = 本次生成，`explicit` = 你指定的）。响应丢失、连接中断、进程被取消时，stdout 不会有回执，但 key 已经在 stderr 里——**用它重试**（`--idempotency-key <key>`）。换新键会绕过幂等门禁、可能多落一条关系与事件。成功时 stdout 的 JSON 回执也带同名 `idempotency_key` 字段，值完全一致；stdout 不含任何提示行，可直接 `| jq`。
+- **CAS**：update / retire 必带 `--expected-revision`。409 `revision_conflict` 时用 `relation info` 读回当前 `revision` 与内容，再决定是否重提。
+- **无物理删除**：停止使用用 `retire`；引用过产品的端点产品无法删除（DELETE 返回 409 `product_referenced` + 引用关系 ID）。要「改错的身份」= 撤销后重建。
+- 历史：`xcart status history <relationId>`；`--format json` 原样返回服务端记录（含 `action`/`revision`/`previous`/`current` 与其他实体的 snake_case 字段），不带 `--format` 的表格视图额外给出「修订号 + 前后变化」列。
 
 ## 效率提示（agent 用）
 
@@ -95,7 +146,9 @@ planned vs done（故事数 + 估算工时，cancelled 已剔除）——**目�
 
 `project list` → `[{ "id", "name", "description"(截断), "activities" }]`
 `overview` → `{ "project_id", "name", "activities", "stories", "done_stories", "tasks", "done_tasks", "task_status", "story_status", "constitution": { "tech_stack_count", "principles_count", "must_principles_count", "modules_count" } }`
-`context export`：默认 Markdown（含技术宪法节）；`--format json` → `{ "product"(精简), "milestones", "constitution"(完整:{tech_stack,architecture_principles,modules}), "activities"(树含故事任务) }`
+`context export`：默认 Markdown（含技术宪法节 + 直接协作关系节）；`--format json` → `{ "product"(精简), "milestones", "constitution"(完整:{tech_stack,architecture_principles,modules}), "activities"(树含故事任务), "product_relationships"(active+planned 扁平), "product_relationship_scope"({statuses,depth,note,queried_at}) }`
+`relation list` → `[{ "id", "consumer", "provider", "kind", "name", "status", "provenance", "revision" }]`（consumer/provider 为对端摘要名称）
+`product consumers` → `{ "product_id", "depth": 1, "consumers": [{ "product": {"id","name"}, "relationships": [{ "id", "kind", "name", "basis", "provenance", "status", ... }] }], "planned_consumers": [同形], "note", "queried_at" }`；未知产品 → `null`（CLI 报可读错误并退出非 0）
 
 
 ## Agent 效率提示（数据统计与解析）

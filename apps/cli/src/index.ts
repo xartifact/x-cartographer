@@ -6,12 +6,17 @@
  * 用户故事地图与任务管理数据。
  *
  * 用法（嵌套子命令 + GNU flag 风格）:
- *   xcart product list | info | create | update | delete       (project 为 deprecated alias)
+ *   xcart product list
+  xcart product directory                        # 五列：英文名 | 中文名 | 命名思路 | 本质 | 技术栈（技术栈只读，来自 ADR）
+  xcart product profile get <id>                 # 三项资料 + 本质 + 只读技术栈
+  xcart product profile set <id> [--english-name] [--chinese-name] [--naming-rationale] [--description]
+                                                 # 空串 = 清空该字段；未提交字段保留 | info | consumers | directory | profile | create | update | delete  (project 为 deprecated alias)
  *   xcart activity list | info | create | update | delete      (journey 为 deprecated alias)
  *   xcart story  list | info | create | update | status | delete | bulk-create
  *   xcart dev-task list | info | create | update | status | claim | delete | next | summary | bulk-create  (task 为 deprecated alias)
  *   xcart milestone list | create | update | delete
  *   xcart adr create | list | show | status | current | as-of-milestone
+ *   xcart relation list | info | create | update | retire   (产品关系)
  *   xcart status history <entityId> | all | ratify <type> <id> --reason
  *   xcart context export <projectId>      (兼容别名: xcart export-context <id>)
  *   xcart overview --project <id>
@@ -28,16 +33,81 @@
  */
 
 import { readFileSync, existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
-const packageMetadata: unknown = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-if (
-  !packageMetadata
-  || typeof packageMetadata !== 'object'
-  || !('version' in packageMetadata)
-  || typeof packageMetadata.version !== 'string'
-) {
-  throw new Error('package.json 缺少 version');
+import { dirname, join as joinPath, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+/**
+ * 执行体所在目录（构建身份与 skills 定位共用）。
+ *
+ * 单文件产物里 `import.meta.url` 不可靠：bun build 折叠入口后，
+ * `fileURLToPath(import.meta.url)` 指向产物**父目录**而非其所在目录
+ * （实测解析出 `/private/tmp/skills`，而实际是 `/private/tmp/packtest/skills`）。
+ * `process.argv[1]` 才是运行时真实执行体路径。
+ */
+function entryDir(): string {
+  const argv1 = process.argv[1];
+  if (argv1 && /\.(js|ts|mjs|cjs)$/.test(argv1)) {
+    try {
+      return dirname(resolve(argv1));
+    } catch { /* 回落到 import.meta.url */ }
+  }
+  return dirname(fileURLToPath(import.meta.url));
 }
-const VERSION = packageMetadata.version;
+
+/**
+ * 构建身份（build provenance）。
+ *
+ * 为什么不再读 `../package.json`：那个路径是**仓库布局**的假设。一旦 CLI 以单文件
+ * 产物分发（dist/xcart.js），`import.meta.url` 的上溯会指到安装目录之外，直接 ENOENT
+ * 崩在启动第一个语句（实测：`ENOENT ... /tmp/package.json`）。
+ *
+ * 改为读**与产物同目录**的 `build-manifest.json`——安装器把 commit/version/构建时间
+ * 写在那里，`--version` 与 `--version --format json` 因此可核对「这份二进制来自哪个
+ * commit」，比恒定 0.1.0 可靠。缺失时（开发期 `bun run src/index.ts`）回落为源码包
+ * version + 未知 commit，绝不抛错。
+ */
+interface BuildInfo {
+  version: string;
+  commit: string;
+  builtAt: string | null;
+  source: 'manifest' | 'package.json' | 'unknown';
+}
+
+function readBuildInfo(): BuildInfo {
+  const here = entryDir();
+  const manifestPath = joinPath(here, 'build-manifest.json');
+  if (existsSync(manifestPath)) {
+    try {
+      const raw: unknown = JSON.parse(readFileSync(manifestPath, 'utf8'));
+      if (raw && typeof raw === 'object') {
+        const m = raw as Record<string, unknown>;
+        const version = typeof m.version === 'string' ? m.version : '0.0.0';
+        const commit = typeof m.commit === 'string' ? m.commit : 'unknown';
+        const builtAt = typeof m.builtAt === 'string' ? m.builtAt : null;
+        return { version, commit, builtAt, source: 'manifest' };
+      }
+    } catch {
+      // 清单损坏不应让 CLI 无法启动：落到下面的回落分支
+    }
+  }
+  // 开发期：源码旁的 package.json（存在才用，缺失不抛）
+  const pkgPath = joinPath(here, '..', 'package.json');
+  if (existsSync(pkgPath)) {
+    try {
+      const raw: unknown = JSON.parse(readFileSync(pkgPath, 'utf8'));
+      if (raw && typeof raw === 'object') {
+        const version = (raw as Record<string, unknown>).version;
+        if (typeof version === 'string') {
+          return { version, commit: 'unknown', builtAt: null, source: 'package.json' };
+        }
+      }
+    } catch { /* 继续回落 */ }
+  }
+  return { version: '0.0.0', commit: 'unknown', builtAt: null, source: 'unknown' };
+}
+
+const BUILD = readBuildInfo();
+const VERSION = BUILD.version;
 const DEFAULT_SERVER = 'http://localhost:8787';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -46,6 +116,7 @@ import {
   resolveEffectiveArchitectureContext,
   type EffectiveArchitectureContext,
   type MilestonePredictability,
+  type ProductRelationshipView,
 } from '@x-cartographer/shared';
 
 // ─── 配置文件 ─────────────────────────────────────────────────
@@ -59,7 +130,10 @@ const CONFIG_DIR = join(
 const TOML_CONFIG_PATH = join(CONFIG_DIR, 'config.toml');
 const LEGACY_CONFIG_PATH = join(CONFIG_DIR, 'config');
 
-type Config = { server?: string; token?: string };
+// 配置中的 workspace 选择按 **server** 分区：同一个 id 对不同 gateway 没有意义，
+// 切 server 时若沿用旧选择就等于跨库误用（fail-closed 的反面）。键是归一化后的
+// server URL，值是 workspace id。
+type Config = { server?: string; token?: string; workspaces?: Record<string, string> };
 
 function parseLegacyConfig(content: string): Config {
   const out: Config = {};
@@ -96,6 +170,19 @@ function parseTomlConfig(content: string): Config {
     if (typeof raw.token !== 'string') throw new Error(`xcart 配置 ${TOML_CONFIG_PATH} 的 token 必须是字符串`);
     config.token = raw.token;
   }
+  if ('workspaces' in raw) {
+    if (raw.workspaces === null || typeof raw.workspaces !== 'object' || Array.isArray(raw.workspaces)) {
+      throw new Error(`xcart 配置 ${TOML_CONFIG_PATH} 的 workspaces 必须是表（server URL → workspace id）`);
+    }
+    const workspaces: Record<string, string> = {};
+    for (const [key, value] of Object.entries(raw.workspaces as Record<string, unknown>)) {
+      if (typeof value !== 'string') {
+        throw new Error(`xcart 配置 ${TOML_CONFIG_PATH} 的 workspaces.${key} 必须是字符串`);
+      }
+      workspaces[key] = value;
+    }
+    config.workspaces = workspaces;
+  }
   return config;
 }
 
@@ -117,6 +204,59 @@ function loadConfig(): Config {
 }
 
 const config = loadConfig();
+// ─── 工作空间 scope ───────────────────────────────────────────
+/**
+ * 隔离边界（docs/design/workspaces-and-product-families.md §4/§6）。
+ *
+ * 解析顺序写死：flag > 环境变量 > 配置。**没有** workspace 就本地报错，
+ * 绝不按 product id 反推归属、也绝不回退成「全空间」请求——服务端在缺 scope 时
+ * 也会 400，但客户端先拒绝更直接（不会先发出一次可能被旧网关全量回应的请求）。
+ *
+ * 选择按 server 分区保存在配置里：同一个 id 在另一个 gateway 上没有意义。
+ */
+// 环境变量名由主协调统一钉死为 XCART_WORKSPACE_ID（契约文档 §1 曾写作 XCART_WORKSPACE）
+const WORKSPACE_ENV = 'XCART_WORKSPACE_ID';
+const WORKSPACE_HEADER = 'X-Workspace-Id';
+/** --workspace 的值；在 main() 里从 flag 写入（配置/环境变量在下面按需读取） */
+let scopeFlag: string | undefined;
+
+type ScopeSource = 'flag' | 'env' | 'config';
+function resolveScope(): { workspaceId: string; source: ScopeSource } | null {
+  if (scopeFlag !== undefined && scopeFlag.trim()) return { workspaceId: scopeFlag.trim(), source: 'flag' };
+  const env = process.env[WORKSPACE_ENV];
+  if (env !== undefined && env.trim()) return { workspaceId: env.trim(), source: 'env' };
+  // 选择按 server 分区：切到另一个 gateway 时旧选择不会被沿用（也不会静默套用）
+  const stored = config.workspaces?.[server.trim().replace(/\/+$/, '')];
+  if (stored && stored.trim()) return { workspaceId: stored.trim(), source: 'config' };
+  return null;
+}
+
+/**
+ * 业务命令取 scope 的唯一入口：缺失即本地失败（fail-closed）。
+ * 返回 {workspaceId, source} 供需要区分来源的命令（workspace current）使用。
+ */
+function requireScope(command: string): { workspaceId: string; source: ScopeSource } {
+  const resolved = resolveScope();
+  if (!resolved) throw missingScopeError(command);
+  return resolved;
+}
+
+/**
+ * 缺 scope 时的本地错误。必须可操作：说清三种给法、当前 server、以及怎么发现候选。
+ * 不回显任何空间内的数据（此时尚未发请求，也没有可泄露的内容）。
+ */
+function missingScopeError(command: string): Error {
+  return new Error(
+    `${command} 需要工作空间 scope：本次调用没有 --workspace、也没有 ${WORKSPACE_ENV}、`
+    + `配置里也没有为 ${server} 选过 workspace。\n`
+    + '  fail-closed：不会返回跨空间数据，也不会按 product id 反推归属。三选一：\n'
+    + '    --workspace <workspaceId>            仅本次调用\n'
+    + `    ${WORKSPACE_ENV}=<workspaceId>        本次 shell\n`
+    + '    xcart workspace use <workspaceId>    为当前 server 持久选择\n'
+    + '  查看可用空间：xcart workspace list',
+  );
+}
+
 
 // ─── 参数解析 ─────────────────────────────────────────────────
 interface ParsedArgs {
@@ -141,7 +281,7 @@ function parseArgs(argv: string[]): ParsedArgs {
         boolFlags.add(a.slice(2));
       }
     } else if (a.startsWith('-') && a.length === 2) {
-      const alias: Record<string, string> = { s: 'server', t: 'token', f: 'format' };
+      const alias: Record<string, string> = { s: 'server', t: 'token', f: 'format', w: 'workspace' };
       const key = alias[a[1]];
       if (key) {
         if (i + 1 < argv.length && !argv[i + 1].startsWith('-')) flags.set(key, argv[++i]);
@@ -160,9 +300,134 @@ let token = config.token ?? process.env.XCART_API_TOKEN ?? '';
 
 const API_TIMEOUT_MS = 30_000;
 
-async function api(path: string, method = 'GET', body?: unknown): Promise<any> {
+class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly code: string | null,
+  ) {
+    super(message);
+  }
+}
+
+/**
+ * 服务端错误体有两种形状（contract §1）：
+ *   新端点 {error:{code,message,…}}；既有端点 {error:"…"} 或 {error:"code",detail}。
+ * 两态都要容错——只认新形状会让旧端点的错误码丢失。
+ */
+function errorCodeOf(payload: unknown): string | null {
+  if (typeof payload !== 'object' || payload === null) return null;
+  const error = (payload as Record<string, unknown>).error;
+  if (typeof error === 'object' && error !== null) {
+    const code = (error as Record<string, unknown>).code;
+    return typeof code === 'string' ? code : null;
+  }
+  // 旧形状：字符串要区分「码」与「人类可读消息」。只把 snake_case 当码——
+  // 消息里几乎总有空格或标点，误判面很窄。
+  return typeof error === 'string' && /^[a-z][a-z0-9]*(_[a-z0-9]+)+$/.test(error) ? error : null;
+}
+
+/**
+ * 旧网关不支持的统一出口。code 与 contract 同名（客户端判定，服务端新版本不产生它），
+ * 供 web/QA 按码分支——不要匹配中文文案。
+ */
+function unsupportedGatewayError(): ApiError {
+  return new ApiError(
+    `网关 ${server} 不支持工作空间（GET /api/workspaces → 404）。\n`
+    + '  这是版本不支持：本 CLI 强制 workspace 隔离，不会用「无 scope」请求绕过边界。\n'
+    + '  请升级该网关到包含 workspaces 的版本，或改用支持 workspace 的 --server。',
+    404,
+    'workspace_scope_unsupported',
+  );
+}
+
+/**
+ * 目标 gateway 是否支持工作空间。**每个进程只探测一次**。
+ *
+ * 为什么不直接带 header 发：旧网关**静默忽略**未知 header 并返回全量数据
+ * （QA 实测：带不带 X-Workspace-Id 都是同样的 1.2MB / 27 产品）。所以「发了 header
+ * 就当生效」是错的，必须先用发现端点确认能力；不支持就终止，**绝不降级**。
+ */
+let workspaceSupport: 'supported' | 'unsupported' | undefined;
+async function assertWorkspaceSupport(): Promise<void> {
+  if (workspaceSupport === 'supported') return;
+  if (workspaceSupport === 'unsupported') throw unsupportedGatewayError();
+  let res: Response;
+  try {
+    res = await fetch(`${server}/api/workspaces`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      signal: AbortSignal.timeout(API_TIMEOUT_MS),
+    });
+  } catch (error) {
+    if (error instanceof Error && error.name === 'TimeoutError') {
+      throw new Error(`无法连接 ${server}（工作空间能力探测超时）`);
+    }
+    throw new Error(`无法连接 ${server}：${error instanceof Error ? error.message : String(error)}`);
+  }
+  // 认证问题不能被误报成「版本不支持」——否则用户会去升级一个只是缺 token 的网关
+  if (res.status === 401 || res.status === 403) {
+    throw new ApiError(
+      `API GET /api/workspaces → ${res.status}: 认证被拒绝，请检查 --token / XCART_API_TOKEN`,
+      res.status,
+      'unauthorized',
+    );
+  }
+  if (res.status === 404) {
+    workspaceSupport = 'unsupported';
+    throw unsupportedGatewayError();
+  }
+  let payload: unknown = null;
+  try { payload = await res.json(); } catch {
+    // 200 + 非 JSON（HTML 兜底页等）不是本网关的 workspace 端点
+    workspaceSupport = 'unsupported';
+    throw unsupportedGatewayError();
+  }
+  /**
+   * 判据是**握手形状**，不是「数组就算」。合法响应必须是 WorkspaceJson[]：
+   * 每项含 id/name/status。200 + null、HTML、404、空对象一律视为不支持。
+   * 绝不能反过来用「业务响应里有没有 workspace_id」判断——合法的
+   * workspace list、task/story 响应、{success:true} 写回本来就没有那个键。
+   */
+  const isWorkspaceList = Array.isArray(payload)
+    && payload.every((w) => isObj(w) && typeof w.id === 'string' && typeof w.name === 'string'
+      && (w.status === 'active' || w.status === 'archived'));
+  if (res.ok && isWorkspaceList) {
+    workspaceSupport = 'supported';
+    return;
+  }
+  if (res.ok) {
+    // 200 但不是握手形状：说明这个路由被别的东西占着，按不支持处理（不降级）
+    workspaceSupport = 'unsupported';
+    throw unsupportedGatewayError();
+  }
+  // 500 等属于「网关故障」，不是「版本不支持」：如实报错，不让用户误以为升级能解决
+  throw new ApiError(
+    `API GET /api/workspaces → ${res.status}: 工作空间能力探测失败（网关异常，非版本问题）`,
+    res.status,
+    errorCodeOf(payload),
+  );
+}
+
+interface ApiOptions {
+  /**
+   * 'require'（缺省）：业务读写，必须带 X-Workspace-Id，缺 scope 本地拒绝。
+   * 'none'：仅工作空间/族的发现与管理入口可用——它们本身就是选择 scope 的地方。
+   */
+  scope?: 'require' | 'none';
+  /** 报错文案中的命令名，便于用户知道哪条命令缺 scope */
+  command?: string;
+}
+
+async function api(path: string, method = 'GET', body?: unknown, options: ApiOptions = {}): Promise<any> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (token) headers.Authorization = `Bearer ${token}`;
+  if ((options.scope ?? 'require') === 'require') {
+    // 先确认网关支持 workspace，再取 scope：顺序反了会先发一次可能被旧网关全量回应的请求
+    await assertWorkspaceSupport();
+    const scope = resolveScope();
+    if (!scope) throw missingScopeError(options.command ?? `${method} ${path}`);
+    headers[WORKSPACE_HEADER] = scope.workspaceId;
+  }
   let res: Response;
   try {
     res = await fetch(`${server}${path}`, {
@@ -179,8 +444,14 @@ async function api(path: string, method = 'GET', body?: unknown): Promise<any> {
   }
   if (!res.ok) {
     let detail = '';
-    try { detail = await res.text(); } catch { /* ignore */ }
-    throw new Error(`API ${method} ${path} → ${res.status}: ${detail.slice(0, 300)}`);
+    let payload: unknown = null;
+    try {
+      detail = await res.text();
+      payload = detail ? JSON.parse(detail) : null;
+    } catch { /* 非 JSON 错误体，保留原文 */ }
+    const code = errorCodeOf(payload);
+    const suffix = code ? ` [${code}]` : '';
+    throw new ApiError(`API ${method} ${path} → ${res.status}${suffix}: ${detail.slice(0, 300)}`, res.status, code);
   }
   const text = await res.text();
   return text ? JSON.parse(text) : null;
@@ -295,6 +566,43 @@ async function fetchArchitectureContext(
 // ─── 命令实现 ─────────────────────────────────────────────────
 type Ctx = { flags: Map<string, string>; format: Format; positional: string[] };
 
+/**
+ * 直接使用方复核查询的人类视图（table / markdown）。
+ *
+ * 与 JSON 不同，这里把「因哪条登记关系被列入」逐条铺开：复核者要判断的是依据是否
+ * 仍然成立，只给计数无法复核。空结果必须写成「登记范围内无匹配」，不能写成
+ * 「无影响」——服务端的 note 原文附在末尾，避免视图自我加码。
+ */
+function renderConsumers(data: Record<string, any>, productId: string): string {
+  const groupsOf = (raw: unknown): Array<Record<string, any>> =>
+    Array.isArray(raw) ? raw.filter((g) => isObj(g)) : [];
+  const relationshipLine = (r: Record<string, any>) =>
+    `  - ${r.kind}「${r.name}」依据: ${r.basis || '-'} | 来源: ${r.provenance} | ${r.id}`;
+  const section = (title: string, groups: Array<Record<string, any>>) => {
+    if (!groups.length) return `\n${title}：登记范围内无匹配使用方（不代表无影响）\n`;
+    const relationCount = groups.reduce(
+      (sum, g) => sum + (Array.isArray(g.relationships) ? g.relationships.length : 0),
+      0,
+    );
+    const blocks = groups.map((g) => {
+      const product = isObj(g.product) ? g.product : {};
+      const relationships = Array.isArray(g.relationships) ? g.relationships : [];
+      return [
+        `- ${product.name || product.id}（${product.id}）— ${relationships.length} 条关系`,
+        ...relationships.filter((r) => isObj(r)).map(relationshipLine),
+      ].join('\n');
+    });
+    return `\n${title}：${groups.length} 个使用方 / ${relationCount} 条关系\n${blocks.join('\n')}\n`;
+  };
+  const note = typeof data.note === 'string' ? data.note : '';
+  return [
+    `# 直接使用方 — ${productId}\n`,
+    section('当前使用（active）', groupsOf(data.consumers)),
+    section('计划采用（planned，不属于当前使用方）', groupsOf(data.planned_consumers)),
+    note ? `\n说明: ${note}\n` : '',
+  ].join('');
+}
+
 // ---------- project ----------
 async function cmdProduct(ctx: Ctx): Promise<void> {
   const sub = ctx.positional[0];
@@ -322,13 +630,135 @@ async function cmdProduct(ctx: Ctx): Promise<void> {
       console.log(render(data, ctx.format === 'table' ? 'json' : ctx.format));
       break;
     }
+    case 'directory': {
+      /**
+       * 产品目录五列（英文名 | 中文名 | 命名思路 | 本质 | 技术栈）。
+       *
+       * 一次请求拿全：技术栈是服务端按 ADR current 的生效折叠聚合的只读值，
+       * 不逐产品再查（避免 N+1），也不读已弃用的 metadata.tech_stack。
+       */
+      const data = await api('/api/products/profile-directory');
+      if (!Array.isArray(data)) throw new Error('产品目录读取失败：服务端返回非数组');
+      const rows = data.map((row: Record<string, unknown>) => {
+        const profile = isObj(row.profile) ? row.profile : {};
+        const text = (v: unknown) => (typeof v === 'string' && v.trim() ? v : '未填写');
+        const stack = Array.isArray(row.tech_stack) ? row.tech_stack.filter((t) => typeof t === 'string') : [];
+        return {
+          english_name: text(profile.english_name),
+          chinese_name: text(profile.chinese_name),
+          naming_rationale: text(profile.naming_rationale),
+          essence: text(row.description),
+          tech_stack: stack.length ? stack.join(', ') : '未登记',
+          // 识别辅助列：现有产品名与 ID（英文名缺失时用它对位，不冒充英文名）
+          product: `${String(row.name ?? '')}（${String(row.id ?? '')}）`,
+        };
+      });
+      if (ctx.format === 'json') {
+        console.log(JSON.stringify(data, null, 2));
+        break;
+      }
+      console.log(render(rows, ctx.format));
+      break;
+    }
+    case 'profile': {
+      const action = ctx.positional[1] ?? 'get';
+      if (action === 'get') {
+        const id = reqId(ctx.positional.slice(2), 'product profile get');
+        const product = await api(`/api/products/${encodeURIComponent(id)}`);
+        // 未知 id 服务端返回 200 + null：不裸解引用
+        if (!isObj(product)) throw new Error(`产品不存在: ${id}`);
+        const profile = isObj(product.metadata) && isObj(product.metadata.profile) ? product.metadata.profile : {};
+        const tech = await api(`/api/adr-records/current?productId=${encodeURIComponent(id)}`);
+        const stack = isObj(tech) && Array.isArray(tech.tech_stack)
+          ? tech.tech_stack.map((t: Record<string, unknown>) => String(t.choice ?? '')).filter(Boolean)
+          : [];
+        const view = {
+          id: product.id,
+          name: product.name,
+          english_name: profile.english_name ?? '',
+          chinese_name: profile.chinese_name ?? '',
+          naming_rationale: profile.naming_rationale ?? '',
+          essence: typeof product.description === 'string' ? product.description : '',
+          // 只读聚合：权威来源是 ADR current，本命令不写它
+          tech_stack: stack,
+          tech_stack_source: 'adr-current',
+        };
+        console.log(render(view, ctx.format === 'table' ? 'json' : ctx.format));
+        break;
+      }
+      if (action === 'set') {
+        const id = reqId(ctx.positional.slice(2), 'product profile set');
+        /**
+         * 只提交显式给出的字段：未提交的子键由服务端保留（嵌套合并）。
+         * 传空串表示显式清空该字段。
+         */
+        const profile: Record<string, string> = {};
+        const english = opt(f, 'english-name', 'englishName');
+        if (english !== undefined) profile.english_name = english;
+        const chinese = opt(f, 'chinese-name', 'chineseName');
+        if (chinese !== undefined) profile.chinese_name = chinese;
+        const rationale = opt(f, 'naming-rationale', 'namingRationale');
+        if (rationale !== undefined) profile.naming_rationale = rationale;
+        const body: Record<string, unknown> = {};
+        if (Object.keys(profile).length) body.metadata = { profile };
+        const description = opt(f, 'description');
+        if (description !== undefined) body.description = description;
+        if (!Object.keys(body).length) {
+          throw new Error(
+            '用法: xcart product profile set <id> [--english-name] [--chinese-name] [--naming-rationale] [--description]',
+          );
+        }
+        const existing = await api(`/api/products/${encodeURIComponent(id)}`);
+        if (!isObj(existing)) throw new Error(`产品不存在: ${id}`);
+        await api(`/api/products/${encodeURIComponent(id)}`, 'PATCH', body);
+        if (ctx.format === 'json') {
+          /**
+           * `--format json` 必须是可解析 JSON：先读回更新后的真实值再输出，
+           * 不输出「✓ 已更新」这类文字，也不在客户端臆造字段。
+           */
+          const updated = await api(`/api/products/${encodeURIComponent(id)}`);
+          if (!isObj(updated)) throw new Error(`读取失败: ${id}`);
+          const updatedProfile = isObj(updated.metadata) && isObj(updated.metadata.profile)
+            ? updated.metadata.profile
+            : {};
+          console.log(JSON.stringify({
+            success: true,
+            id: updated.id,
+            name: updated.name,
+            english_name: updatedProfile.english_name ?? '',
+            chinese_name: updatedProfile.chinese_name ?? '',
+            naming_rationale: updatedProfile.naming_rationale ?? '',
+            essence: typeof updated.description === 'string' ? updated.description : '',
+          }, null, 2));
+          break;
+        }
+        console.log(`✓ 已更新 ${id} 的产品资料`);
+        break;
+      }
+      throw new Error(`未知子命令: product profile ${action}\n\n用法: xcart product profile get|set`);
+    }
     case 'create': {
       const body: Record<string, unknown> = { name: req(f, 'name') };
       const desc = opt(f, 'description'); if (desc !== undefined) body.description = desc;
       const tech = splitList(opt(f, 'tech-stack', 'techStack')); if (tech) body.tech_stack = tech;
       const wd = opt(f, 'workspace-dir', 'workspaceDir'); if (wd !== undefined) body.workspace_dir = wd;
       const prov = opt(f, 'provenance'); if (prov) body.provenance = prov;
-      const data = await api('/api/products', 'POST', body);
+      /**
+       * workspace 归属（契约 §3）：body 的 workspaceId 必须与 header 一致。
+       * 不一致要在本地拒绝——发出去只会换回 400，而且调用方会以为是 header 没生效。
+       */
+      const scope = requireScope('xcart product create');
+      const explicitWs = opt(f, 'workspace-id', 'workspaceId');
+      if (explicitWs !== undefined && explicitWs !== scope.workspaceId) {
+        throw new Error(
+          `--workspace-id ${explicitWs} 与本次 scope ${scope.workspaceId} 不一致：`
+          + '创建的归属空间必须等于请求 scope（换空间只能通过迁移）',
+        );
+      }
+      body.workspaceId = scope.workspaceId;
+      const family = opt(f, 'family', 'familyId');
+      if (family !== undefined) body.familyId = family === 'none' || family === '' ? null : family;
+      const data = await api('/api/products', 'POST', body, { command: 'product create' });
       console.log(render(data, ctx.format));
       break;
     }
@@ -337,7 +767,24 @@ async function cmdProduct(ctx: Ctx): Promise<void> {
       const body: Record<string, unknown> = {};
       const name = opt(f, 'name'); if (name !== undefined) body.name = name;
       const desc = opt(f, 'description'); if (desc !== undefined) body.description = desc;
-      const data = await api(`/api/products/${id}`, 'PATCH', body);
+      /**
+       * 归属只能改族（familyId），**不能**改 workspace（契约 §3：
+       * PATCH 带 workspaceId → 400 workspace_immutable）。换空间走 transfer。
+       * familyId 只在显式给出时发送：不发送 ≠ 置空，避免擦掉兄弟字段。
+       */
+      const family = opt(f, 'family', 'familyId');
+      if (family !== undefined) body.familyId = family === 'none' || family === '' ? null : family;
+      const explicitWs = opt(f, 'workspace-id', 'workspaceId');
+      if (explicitWs !== undefined) {
+        throw new Error(
+          '产品不能用 update 改归属空间（会绕过迁移闭包）：请用 '
+          + `xcart transfer preflight ${id} --target ${explicitWs} → xcart transfer commit`,
+        );
+      }
+      if (!Object.keys(body).length) {
+        throw new Error('用法: xcart product update <id> [--name] [--description] [--family <id>|none]');
+      }
+      const data = await api(`/api/products/${id}`, 'PATCH', body, { command: 'product update' });
       console.log(render(data, ctx.format));
       break;
     }
@@ -345,6 +792,21 @@ async function cmdProduct(ctx: Ctx): Promise<void> {
       const id = reqId(ctx.positional.slice(1), 'project delete');
       const res = await api(`/api/products/${id}`, 'DELETE');
       console.log(render(res, ctx.format));
+      break;
+    }
+    case 'consumers': {
+      // 直接使用方复核查询（docs/design/product-portfolio.md §5.3/§6，US-435）
+      const id = opt(f, 'id', 'product', 'project') ?? ctx.positional[1];
+      if (!id) throw new Error('用法: xcart product consumers <productId>');
+      const data = await api(`/api/products/${encodeURIComponent(id)}/consumers`);
+      // 未知产品返回 null（200）：打印 "null" 会被误读为「登记范围内无使用方」
+      if (!isObj(data)) throw new Error(`产品不存在: ${id}`);
+      if (ctx.format === 'json') {
+        // 原样保留服务端契约（product_id/depth/consumers/planned_consumers/note/queried_at）
+        console.log(JSON.stringify(data, null, 2));
+        break;
+      }
+      console.log(renderConsumers(data, id));
       break;
     }
     default: throw new Error(`未知子命令: project ${sub ?? ''}\n\n${helpText()}`);
@@ -1216,6 +1678,33 @@ async function cmdCtx(ctx: Ctx): Promise<void> {
   console.log(lines.join('\n'));
 }
 
+/**
+ * 关系事件的前后快照差异（人类可读）。
+ *
+ * 只比较可能变化的字段（身份字段创建后固定）：状态、描述、依据、来源。
+ * created 事件没有前态，直接展示当前值摘要。
+ */
+function diffSnapshot(previous: unknown, current: unknown): string {
+  const cur = isObj(current) ? current : {};
+  const prev = isObj(previous) ? previous : null;
+  if (!prev) {
+    return `新建 status=${String(cur.status ?? '')} kind=${String(cur.kind ?? '')} name=${String(cur.name ?? '')}`;
+  }
+  const fields = [
+    ['status', '状态'],
+    ['description', '描述'],
+    ['basis', '依据'],
+    ['provenance', '来源'],
+  ] as const;
+  const parts: string[] = [];
+  for (const [key, label] of fields) {
+    const before = String(prev[key] ?? '');
+    const after = String(cur[key] ?? '');
+    if (before !== after) parts.push(`${label}: ${before || '(空)'} → ${after || '(空)'}`);
+  }
+  return parts.length ? parts.join('; ') : '(无字段变化)';
+}
+
 async function cmdStatus(ctx: Ctx): Promise<void> {
   const sub = ctx.positional[0] ?? 'all';
   switch (sub) {
@@ -1223,7 +1712,34 @@ async function cmdStatus(ctx: Ctx): Promise<void> {
       const entityId = opt(ctx.flags, 'entity', 'entityId') ?? ctx.positional[1];
       if (!entityId) throw new Error('用法: xcart status history <entityId>');
       const data = await api(`/api/status-changes?entityId=${encodeURIComponent(entityId)}`);
-      console.log(render(data, ctx.format));
+      if (!Array.isArray(data)) throw new Error(`该实体没有历史记录或读取失败: ${entityId}`);
+      /**
+       * JSON 原样输出：既有消费者按 snake_case 读 id/entity_id/entity_type/
+       * previous_status/new_status/changed_at/changed_by，关系事件还带 action /
+       * revision（数字）/ previous / current。任何投影都只属于人类视图——
+       * 把 JSON 也改成展示用的扁平列会静默破坏 Agent 解析（revision 还会变字符串）。
+       */
+      if (ctx.format === 'json') {
+        console.log(JSON.stringify(data, null, 2));
+        break;
+      }
+      // 人类视图（table / markdown）：列取自首行，故两条轴在所有行都固定输出，
+      // 非关系事件留 '-'——否则非关系行在前时 revision/change 整列被吞掉。
+      // JSON 分支已原样返回，此处不涉及数据契约。
+      const rows = data.map((entry) => {
+        if (!isObj(entry))
+          return { at: String(entry), action: '-', status: '-', revision: '-', change: '-', reason: '' };
+        const isRelationship = entry.entity_type === 'product_relationship';
+        return {
+          at: String(entry.changed_at ?? ''),
+          action: isRelationship ? String(entry.action ?? '') : '-',
+          status: `${String(entry.previous_status ?? '')} → ${String(entry.new_status ?? '')}`,
+          revision: isRelationship ? String(entry.revision ?? '') : '-',
+          change: isRelationship ? diffSnapshot(entry.previous, entry.current) : '-',
+          reason: String(entry.reason ?? ''),
+        };
+      });
+      console.log(render(rows, ctx.format));
       break;
     }
     case 'ratify': {
@@ -1265,10 +1781,25 @@ async function cmdStatus(ctx: Ctx): Promise<void> {
 async function cmdTrace(ctx: Ctx): Promise<void> {
   const [kind, id] = ctx.positional;
   if (!kind || !id || !['story', 'module', 'adr'].includes(kind)) {
-    throw new Error('用法: xcart trace <story|module|adr> <entityId>');
+    throw new Error('用法: xcart trace <story|module|adr> <entityId> [--product <productId>]');
   }
   const param = kind === 'story' ? 'storyId' : kind === 'module' ? 'moduleId' : 'adrId';
-  const data = (await api(`/api/trace?${param}=${encodeURIComponent(id)}`)) as unknown;
+  /**
+   * 模块身份是**复合键** `(product_id, slug)`：只给 slug 服务端无法解析归属，
+   * 会回「entity not found in current workspace」——那看起来像模块不存在，
+   * 实际是缺产品键。story/adr 可经父链解析，模块不行，故在此强制要求。
+   */
+  const productId = opt(ctx.flags, 'product', 'project');
+  if (kind === 'module' && !productId) {
+    throw new Error(
+      'trace module 需要 --product <productId>：模块身份是复合键 (product_id, slug)，'
+      + '仅凭 slug 无法确定归属（服务端会按「无法解析」处理）\n'
+      + `  用法: xcart trace module ${id} --product <productId>`,
+    );
+  }
+  const query = `${param}=${encodeURIComponent(id)}`
+    + (productId ? `&productId=${encodeURIComponent(productId)}` : '');
+  const data = (await api(`/api/trace?${query}`)) as unknown;
   if (!isObj(data)) throw new Error(`追溯对象不存在: ${kind} ${id}`);
   if ('error' in data && typeof data.error === 'string') throw new Error(data.error);
 
@@ -1379,8 +1910,18 @@ function summarizeTree(
 }
 
 async function cmdContextExport(projectId: string, fmt: Format): Promise<void> {
-  const proj = await api(`/api/products/${projectId}`);
+  // 导出必须是单空间：先在本地确定 scope，缺了就失败（绝不导出全部）
+  const scope = requireScope('xcart context export');
+  const proj = await api(`/api/products/${projectId}`, 'GET', undefined, { command: 'context export' });
   if (!isObj(proj) || !proj.id) throw new Error(`项目不存在: ${projectId}`);
+  /**
+   * 纵深防御：服务端已按 header 过滤（跨空间 GET 返回 200 + null），
+   * 但如果它返回了别的空间的产品，导出就会串空间。这里再拒绝一次，
+   * 错误信息只说「不属于当前工作空间」，不回显对端的空间名或统计。
+   */
+  if (typeof proj.workspace_id === 'string' && proj.workspace_id !== scope.workspaceId) {
+    throw new Error(`产品 ${projectId} 不属于当前工作空间（${scope.workspaceId}）：拒绝导出跨空间上下文`);
+  }
   const milestones = await api(`/api/milestones?productId=${encodeURIComponent(projectId)}`).catch(() => []);
   // 技术宪法摘要（容错：无 ADR 时降级空宪法，不得让 context export 整体失败）
   const constitution = await api(`/api/adr-records/current?productId=${encodeURIComponent(projectId)}`).catch(() => ({
@@ -1421,13 +1962,74 @@ async function cmdContextExport(projectId: string, fmt: Format): Promise<void> {
           .join('\n')
       }\n`
     : '';
+  /**
+   * 直接产品协作关系（一跳，只含 active 与 planned）。
+   *
+   * 读取失败必须显式报错：把失败降级为空数组会让 Agent 把「查不到」当成
+   * 「没有协作方」，与设计 §6「关系获取失败必须显式报错，不能伪装为空」冲突。
+   * retired 不进入导出（通过 `xcart relation list --status retired` / 关系历史查）。
+   */
+  const relationshipGroups: { active: ProductRelationshipView[]; planned: ProductRelationshipView[] } = {
+    active: [],
+    planned: [],
+  };
+  for (const status of ['active', 'planned'] as const) {
+    const raw = await api(
+      `/api/product-relationships?productId=${encodeURIComponent(projectId)}&status=${status}`,
+    );
+    if (!Array.isArray(raw))
+      throw new Error(`产品关系读取失败（status=${status}）：服务端返回非数组，不能当作「无协作方」`);
+    relationshipGroups[status] = raw as ProductRelationshipView[];
+  }
+  const relationshipLine = (r: ProductRelationshipView) => {
+    const outgoing = r.consumer_product_id === projectId;
+    const other = outgoing ? r.provider : r.consumer;
+    const arrow = outgoing ? `我们 → ${other.name}` : `${other.name} → 我们`;
+    return `- [${r.kind}] ${arrow}（${r.name}）依据: ${r.basis || '-'} | 来源: ${r.provenance} | 修订: ${r.revision} | ${r.id}`;
+  };
+  /**
+   * 产品目录五项资料（供外部 LLM 理解这个产品是谁）。
+   *
+   * 只导出被查询产品自身的一行；技术栈标注来源为 ADR current，空值写「未登记」，
+   * 不把未填写当成「没有」。读取失败必须显式报错（与关系节同一口径），
+   * 不能静默降级成空资料。
+   */
+  // 端点返回整目录（一次查询 + ADR 聚合，查询次数固定）；本产品那一行在此本地挑出
+  const directory = await api('/api/products/profile-directory');
+  const directoryRows = Array.isArray(directory) ? directory : null;
+  if (!directoryRows)
+    throw new Error('产品目录读取失败：服务端返回非数组，不能当作「未填写」');
+  const selfProfile = directoryRows.find((r: Record<string, unknown>) => r.id === projectId) ?? null;
+  const profileSection = selfProfile
+    ? (() => {
+        const profile = isObj(selfProfile.profile) ? selfProfile.profile : {};
+        const text = (v: unknown) => (typeof v === 'string' && v.trim() ? v : '未填写');
+        const stack = Array.isArray(selfProfile.tech_stack)
+          ? selfProfile.tech_stack.filter((t: unknown) => typeof t === 'string')
+          : [];
+        return `## 产品资料\n
+- 英文名: ${text(profile.english_name)}
+- 中文名: ${text(profile.chinese_name)}
+- 命名思路: ${text(profile.naming_rationale)}
+- 本质: ${text(selfProfile.description)}
+- 技术栈: ${stack.length ? stack.join(', ') : '未登记'}（只读，来源：ADR current）\n`;
+      })()
+    : '';
+
+  const relationshipsSection = `## 直接协作关系（仅已登记，一跳，不含已撤销）\n
+> 范围：本产品作为使用方或提供方的 active/planned 关系；对端只给摘要，不递归其故事与任务。
+> 未登记不代表无依赖——空白表示「在当前登记范围内未知」。\n
+### 当前使用（active）\n${relationshipGroups.active.map(relationshipLine).join('\n') || '-（未登记）'}\n
+### 计划采用（planned）\n${relationshipGroups.planned.map(relationshipLine).join('\n') || '-（未登记）'}\n`;
   const md = `# ${proj.name} — 全景上下文\n
 > 产品: ${proj.id} | 描述: ${proj.description ?? '-'}\n
 ## 统计\n
 - 用户活动: ${treeActivities.length} | 故事: ${storyCount} | 研发任务: ${taskCount}（完成 ${doneTasks}，其中模块锚定 ${governance.length}）\n
 - 发布: ${(Array.isArray(milestones) ? milestones : []).map((m) => `${m.name}(${m.status})`).join(', ') || '-'}\n
+${profileSection}
 ${constitutionSection}
 ${governanceSection}
+${relationshipsSection}
 ## 故事地图（用户活动 × 用户故事）\n
 ${activityBlocks.join('\n\n')}\n`;
   if (fmt === 'markdown') console.log(md);
@@ -1438,6 +2040,30 @@ ${activityBlocks.join('\n\n')}\n`;
     activities: treeActivities,
     // 与 activities 并列（而非嵌进某个活动）——它们不属任何活动列
     module_anchored_tasks: governance,
+    // 产品资料五项（US-456）：技术栈为 ADR current 只读聚合
+    product_profiles: selfProfile
+      ? [
+          {
+            id: selfProfile.id,
+            name: selfProfile.name,
+            english_name: isObj(selfProfile.profile) ? (selfProfile.profile.english_name ?? '') : '',
+            chinese_name: isObj(selfProfile.profile) ? (selfProfile.profile.chinese_name ?? '') : '',
+            naming_rationale: isObj(selfProfile.profile) ? (selfProfile.profile.naming_rationale ?? '') : '',
+            essence: typeof selfProfile.description === 'string' ? selfProfile.description : '',
+            tech_stack: Array.isArray(selfProfile.tech_stack) ? selfProfile.tech_stack : [],
+            tech_stack_source: 'adr-current',
+          },
+        ]
+      : [],
+    // 关系节（TASK-1220）：保留原有字段不动，只新增；对端是摘要，不递归
+    product_relationships: [...relationshipGroups.active, ...relationshipGroups.planned],
+    product_relationship_scope: {
+      statuses: ['active', 'planned'],
+      depth: 1,
+      // 缺少接口/版本/环境信息会限制结论——导出必须自我限定，避免被读成「无依赖」
+      note: '仅覆盖已登记关系；未登记不等于无依赖。对端只给摘要，不递归。',
+      queried_at: new Date().toISOString(),
+    },
   }, null, 2));
   else console.log(JSON.stringify(md, null, 2));
 }
@@ -1484,11 +2110,173 @@ async function cmdOverview(ctx: Ctx): Promise<void> {
   console.log(md);
 }
 
+// ---------- relation（产品关系；docs/design/product-portfolio.md）----------
+/**
+ * 关系写入的幂等键解析。
+ *
+ * 语义要求：**同一次未知结果的重试必须复用同一个键**。显式 `--idempotency-key`
+ * 优先级最高；未提供时只生成一次，并在发送请求**之前**把键写到 stderr。
+ * 绝不在每次重试随机换键——那会绕过服务端的幂等门禁。
+ */
+function resolveIdempotencyKey(f: ParsedArgs['flags']): { key: string; generated: boolean } {
+  const explicit = opt(f, 'idempotency-key', 'idempotencyKey');
+  if (explicit) return { key: explicit, generated: false };
+  return { key: `cli-${crypto.randomUUID()}`, generated: true };
+}
+
+/**
+ * 发送写请求前的幂等键公告（stderr）。
+ *
+ * 为什么必须在发送前：响应丢失、连接中断、调用方取消时，成功回执根本没有机会
+ * 输出——若键只在成功后打印，调用方就永远拿不到它，只能新生成一个键重试，
+ * 于是服务端的幂等门禁被绕过（可能多落一条关系与事件）。stderr 与 stdout 分离：
+ * stdout 仍只承载合法 JSON 回执，脚本管道不受污染。
+ *
+ * 格式稳定可提取：`xcart idempotency_key=<key>`。
+ */
+function announceIdempotencyKey(key: string, generated: boolean): void {
+  console.error(
+    `xcart idempotency_key=${key} (${generated ? 'generated' : 'explicit'}; reuse it when retrying)`,
+  );
+}
+
+/** 关系写入回执：JSON 回执内带幂等键；stdout 不夹杂任何提示行 */
+function renderWriteReceipt(data: unknown, fmt: Format, key: string): void {
+  if (fmt === 'json') {
+    console.log(JSON.stringify({ ...(isObj(data) ? data : { data }), idempotency_key: key }, null, 2));
+    return;
+  }
+  console.log(render(data, fmt));
+}
+
+async function cmdRelation(ctx: Ctx): Promise<void> {
+  const sub = ctx.positional[0];
+  const f = ctx.flags;
+  switch (sub) {
+    case 'list': {
+      // 缺省 active（与设计一致）；--status all 显式放开
+      const qs = new URLSearchParams();
+      const productId = opt(f, 'product', 'productId');
+      if (productId) qs.set('productId', productId);
+      const direction = opt(f, 'direction');
+      if (direction) qs.set('direction', direction);
+      const kind = opt(f, 'kind');
+      if (kind) qs.set('kind', kind);
+      const status = opt(f, 'status');
+      if (status) qs.set('status', status);
+      const data = await api(`/api/product-relationships?${qs.toString()}`);
+      if (!Array.isArray(data)) throw new Error('关系列表读取失败：服务端返回非数组');
+      const rows = data.map((r: Record<string, unknown>) => ({
+        id: r.id,
+        consumer: isObj(r.consumer) ? r.consumer.name : r.consumer_product_id,
+        provider: isObj(r.provider) ? r.provider.name : r.provider_product_id,
+        kind: r.kind,
+        name: r.name,
+        status: r.status,
+        provenance: r.provenance,
+        revision: r.revision,
+      }));
+      console.log(render(rows, ctx.format));
+      break;
+    }
+    case 'info': {
+      const id = reqId(ctx.positional.slice(1), 'relation info');
+      const data = await api(`/api/product-relationships/${encodeURIComponent(id)}`);
+      // 服务端对未知 id 返回 200 + null：直接打印 null 会被误读为「存在但字段为空」
+      if (!isObj(data)) throw new Error(`关系不存在: ${id}`);
+      console.log(render(data, ctx.format === 'table' ? 'json' : ctx.format));
+      break;
+    }
+    case 'create': {
+      const { key, generated } = resolveIdempotencyKey(f);
+      const body: Record<string, unknown> = {
+        consumerProductId: req(f, 'consumer'),
+        providerProductId: req(f, 'provider'),
+        kind: req(f, 'kind'),
+        name: req(f, 'name'),
+        // 依据必填（服务端同样强制）：active 时它就是「当前使用依据」
+        basis: req(f, 'basis'),
+        reason: req(f, 'reason'),
+        idempotencyKey: key,
+      };
+      const description = opt(f, 'description'); if (description !== undefined) body.description = description;
+      // 状态与来源是两个独立轴：不因描述/依据存在而推断 active
+      const status = opt(f, 'status'); if (status !== undefined) body.status = status;
+      const provenance = opt(f, 'provenance'); if (provenance !== undefined) body.provenance = provenance;
+      const changedBy = opt(f, 'by'); if (changedBy !== undefined) body.changedBy = changedBy;
+      // 必填校验已全部通过、真正发送前公告键（覆盖响应丢失/取消）
+      announceIdempotencyKey(key, generated);
+      const data = await api('/api/product-relationships', 'POST', body);
+      renderWriteReceipt(data, ctx.format, key);
+      break;
+    }
+    case 'update': {
+      const id = reqId(ctx.positional.slice(1), 'relation update');
+      const { key, generated } = resolveIdempotencyKey(f);
+      const body: Record<string, unknown> = {
+        expectedRevision: Number(req(f, 'expected-revision', 'expectedRevision')),
+        reason: req(f, 'reason'),
+        idempotencyKey: key,
+      };
+      const description = opt(f, 'description'); if (description !== undefined) body.description = description;
+      const basis = opt(f, 'basis'); if (basis !== undefined) body.basis = basis;
+      const status = opt(f, 'status'); if (status !== undefined) body.status = status;
+      const provenance = opt(f, 'provenance'); if (provenance !== undefined) body.provenance = provenance;
+      const changedBy = opt(f, 'by'); if (changedBy !== undefined) body.changedBy = changedBy;
+      announceIdempotencyKey(key, generated);
+      const data = await api(`/api/product-relationships/${encodeURIComponent(id)}`, 'PATCH', body);
+      renderWriteReceipt(data, ctx.format, key);
+      break;
+    }
+    case 'retire': {
+      const id = reqId(ctx.positional.slice(1), 'relation retire');
+      const { key, generated } = resolveIdempotencyKey(f);
+      // 必填校验先完成，再公告键、再发送：校验失败时不得发请求，也不出现键
+      const expectedRevision = Number(req(f, 'expected-revision', 'expectedRevision'));
+      const reason = req(f, 'reason');
+      announceIdempotencyKey(key, generated);
+      const data = await api(`/api/product-relationships/${encodeURIComponent(id)}/retire`, 'POST', {
+        expectedRevision,
+        reason,
+        idempotencyKey: key,
+        ...(opt(f, 'by') !== undefined ? { changedBy: opt(f, 'by') } : {}),
+      });
+      renderWriteReceipt(data, ctx.format, key);
+      break;
+    }
+    default:
+      throw new Error(
+        `未知子命令: relation ${sub ?? ''}\n\n`
+        + '用法: xcart relation list|info|create|update|retire（见 xcart --help）',
+      );
+  }
+}
+
+/**
+ * skills 资源定位（包形态安全）。
+ *
+ * 发布形态：`skills/` 与 `xcart.js` **同级**（pack.ts 就这么铺），
+ *           故首个候选是 `here/skills`；兼容 `<pkg>/dist/xcart.js` + `<pkg>/skills`。
+ * 开发形态：`apps/cli/src` 上溯三级到 `<repo>/skills`。
+ *
+ * 按顺序探测、先存在者胜出；都不存在时返回首个候选，由调用方给出可读错误。
+ */
+function resolveSkillsDir(): string {
+  const here = entryDir();
+  const candidates = [
+    joinPath(here, 'skills'),                       // 发布：xcart.js 与 skills/ 同级
+    joinPath(here, '..', 'skills'),                 // 发布备选：<pkg>/dist/xcart.js
+    joinPath(here, '..', '..', '..', 'skills'),     // 开发：apps/cli/src → repo/skills
+  ];
+  for (const c of candidates) if (existsSync(c)) return c;
+  return candidates[0];
+}
+
 // ---------- skill ----------
 async function cmdSkill(ctx: Ctx): Promise<void> {
   const sub = ctx.positional[0] ?? 'list';
-  const repoRoot = new URL('../../..', import.meta.url).pathname; // apps/cli/src -> repo root
-  const skillsDir = `${repoRoot}skills`;
+  // 包形态下不靠「上溯三级找仓库根」：安装后 <pkg>/skills 才是唯一可靠位置
+  const skillsDir = resolveSkillsDir();
   const f = ctx.flags;
   switch (sub) {
     case 'list': {
@@ -1502,12 +2290,11 @@ async function cmdSkill(ctx: Ctx): Promise<void> {
     case 'install': {
       const { cpSync, existsSync, lstatSync, mkdirSync, realpathSync, readdirSync } = await import('node:fs');
       const { resolve, isAbsolute } = await import('node:path');
-      // repoRoot 是绝对路径（由 import.meta.url 推出）。--dir 的相对路径必须按它
-      // 解析：fs 对相对路径按 process.cwd() 解析，导致 `--cwd apps/cli` 调用时
-      // 装到 apps/cli/.agents/skills（静默装错位置，调用方以为已安装）。
+      // --dir 的相对路径按**包根**解析（skills 的父目录），不按 process.cwd()：
+      // fs 相对 cwd 解析会让 `--cwd apps/cli` 调用装到 apps/cli/.agents/skills。
       const explicit = opt(f, 'dir');
       const targets = explicit
-        ? [isAbsolute(explicit) ? explicit : resolve(repoRoot, explicit)]
+        ? [isAbsolute(explicit) ? explicit : resolve(dirname(skillsDir), explicit)]
         : [join(homedir(), '.agents', 'skills')];
       if (!existsSync(skillsDir)) throw new Error(`skills 目录不存在: ${skillsDir}`);
       const dirs = readdirSync(skillsDir).filter((d) => !d.startsWith('.'));
@@ -1516,6 +2303,10 @@ async function cmdSkill(ctx: Ctx): Promise<void> {
       // 用户级目录不在仓库管辖内，会静默陈旧数月；回执必须说出来。
       const updated: string[] = [];
       const linked: string[] = [];
+      /** 覆盖前备份过的用户本地修改（绝对路径），回执里必须列出 */
+      const backups: string[] = [];
+      /** 本次被覆盖（含用户改动）的 skill，便于人读回执 */
+      const touched: string[] = [];
       for (const t of targets) {
         for (const d of dirs) {
           const dest = `${t}/${d}`;
@@ -1544,12 +2335,27 @@ async function cmdSkill(ctx: Ctx): Promise<void> {
             }
           }
           const destFile = `${dest}/SKILL.md`;
+          let localEdits = false;
           if (existsSync(destFile)) {
             const same = readFileSync(destFile, 'utf-8') === readFileSync(`${source}/SKILL.md`, 'utf-8');
-            if (!same) updated.push(`${d}（${t}）`);
+            if (!same) {
+              updated.push(`${d}（${t}）`);
+              /**
+               * 用户可能手改过已安装的 skill（调本地命令、加私有约定）。
+               * 覆盖前**先备份**，否则升级会静默销毁用户改动——这是不可逆的数据损失。
+               * 备份目录带时间戳，且不参与后续覆盖。
+               */
+              const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+              const backupRoot = join(t, '.xcart-backup', stamp);
+              mkdirSync(backupRoot, { recursive: true });
+              cpSync(dest, join(backupRoot, d), { recursive: true });
+              backups.push(`${join(backupRoot, d)}`);
+              localEdits = true;
+            }
           }
           mkdirSync(dest, { recursive: true });
           cpSync(source, dest, { recursive: true });
+          if (localEdits) touched.push(`${d}（${t}）`);
         }
         installed.push(t);
       }
@@ -1559,9 +2365,14 @@ async function cmdSkill(ctx: Ctx): Promise<void> {
         skills: dirs,
         ...(linked.length ? { linked } : {}),
         ...(updated.length ? { updated_stale: updated } : {}),
+        ...(backups.length ? { backups } : {}),
       }, ctx.format));
       if (updated.length && ctx.format !== 'json') {
-        console.log(`\n注意：${updated.length} 份副本此前陈旧，已更新为当前源。`);
+        console.log(`\n注意：${updated.length} 份副本此前与源不同，已更新为当前源。`);
+        if (backups.length) {
+          console.log(`用户本地修改已备份到（覆盖前）：`);
+          for (const b of backups) console.log(`  ${b}`);
+        }
       }
       break;
     }
@@ -1581,17 +2392,345 @@ async function cmdLegacy(ctx: Ctx, where: string): Promise<void> {
   }
 }
 
+// ---------- workspace（发现与管理入口：本身**不需要** scope）----------
+/**
+ * workspace 是选择 scope 的地方，所以它的全部子命令都走 `scope: 'none'`。
+ * 这是契约里唯一豁免 scope 的业务组——family 不在其中（见 cmdFamily）。
+ */
+async function cmdWorkspace(ctx: Ctx): Promise<void> {
+  const sub = ctx.positional[0] ?? 'list';
+  const f = ctx.flags;
+
+  switch (sub) {
+    case 'list': {
+      const rows = await api('/api/workspaces', 'GET', undefined, { scope: 'none' });
+      if (!Array.isArray(rows)) throw new Error('工作空间列表读取失败：服务端返回非数组');
+      const active = resolveScope();
+      // 标出「当前生效的选择」：用户需要知道命令实际会打到哪个空间
+      const annotated = rows.map((w: Record<string, unknown>) => ({
+        ...w,
+        selected: active?.workspaceId === w.id,
+      }));
+      if (ctx.format === 'json') {
+        console.log(JSON.stringify(annotated, null, 2));
+        break;
+      }
+      console.log(render(annotated.map((w: Record<string, unknown>) => ({
+        id: w.id,
+        name: w.name,
+        status: w.status,
+        products: w.product_count ?? 0,
+        families: w.family_count ?? 0,
+        selected: w.selected ? '*' : '',
+      })), ctx.format));
+      if (!active) {
+        // 没有选择不是错误（发现入口必须能用），但必须明确说出来
+        console.error('尚未选择工作空间：业务命令需要 --workspace、XCART_WORKSPACE_ID 或 `xcart workspace use <id>`。');
+      }
+      break;
+    }
+    case 'info': {
+      const id = reqId(ctx.positional.slice(1), 'workspace info');
+      const data = await api(`/api/workspaces/${encodeURIComponent(id)}`, 'GET', undefined, { scope: 'none' });
+      if (!isObj(data)) throw new Error(`工作空间不存在: ${id}`);
+      console.log(render(data, ctx.format === 'table' ? 'json' : ctx.format));
+      break;
+    }
+    case 'create': {
+      const body: Record<string, unknown> = { name: req(f, 'name') };
+      const note = opt(f, 'note'); if (note !== undefined) body.note = note;
+      const provenance = opt(f, 'provenance'); if (provenance !== undefined) body.provenance = provenance;
+      const data = await api('/api/workspaces', 'POST', body, { scope: 'none' });
+      console.log(render(data, ctx.format));
+      break;
+    }
+    case 'rename':
+    case 'update': {
+      const id = reqId(ctx.positional.slice(1), `workspace ${sub}`);
+      const body: Record<string, unknown> = {};
+      const name = opt(f, 'name'); if (name !== undefined) body.name = name;
+      const note = opt(f, 'note'); if (note !== undefined) body.note = note;
+      const provenance = opt(f, 'provenance'); if (provenance !== undefined) body.provenance = provenance;
+      if (!Object.keys(body).length) {
+        throw new Error(`用法: xcart workspace ${sub} <id> [--name] [--note] [--provenance]`);
+      }
+      const data = await api(`/api/workspaces/${encodeURIComponent(id)}`, 'PATCH', body, { scope: 'none' });
+      console.log(render(data, ctx.format));
+      break;
+    }
+    case 'archive':
+    case 'restore': {
+      const id = reqId(ctx.positional.slice(1), `workspace ${sub}`);
+      const data = await api(`/api/workspaces/${encodeURIComponent(id)}/${sub}`, 'POST', {}, { scope: 'none' });
+      console.log(render(data, ctx.format));
+      break;
+    }
+    case 'delete': {
+      const id = reqId(ctx.positional.slice(1), 'workspace delete');
+      const data = await api(`/api/workspaces/${encodeURIComponent(id)}`, 'DELETE', undefined, { scope: 'none' });
+      // 删除后清掉指向它的本地选择，避免后续命令拿已删 id 反复失败
+      const current = loadConfig();
+      const key = server.trim().replace(/\/+$/, '');
+      if (current.workspaces?.[key] === id) {
+        writeTomlConfig({
+          ...current,
+          workspaces: Object.fromEntries(
+            Object.entries(current.workspaces ?? {}).filter(([entry]) => entry !== key),
+          ),
+        });
+        console.error(`已清除当前 server 对该工作空间的选择（${id} 已删除）。`);
+      }
+      console.log(render(data, ctx.format));
+      break;
+    }
+    case 'use': {
+      const id = reqId(ctx.positional.slice(1), 'workspace use');
+      // 选择前先确认存在：把错 id 写进配置会让之后每条命令都失败
+      const target = await api(`/api/workspaces/${encodeURIComponent(id)}`, 'GET', undefined, { scope: 'none' });
+      if (!isObj(target)) throw new Error(`工作空间不存在: ${id}`);
+      if (target.status === 'archived') {
+        throw new Error(`工作空间 ${id} 已归档（只读）：拒绝设为当前选择，请先 restore`);
+      }
+      const current = loadConfig();
+      const key = server.trim().replace(/\/+$/, '');
+      writeTomlConfig({ ...current, workspaces: { ...current.workspaces, [key]: id } });
+      console.log(render({ success: true, server: key, workspace_id: id, name: target.name }, ctx.format));
+      break;
+    }
+    case 'current': {
+      const active = resolveScope();
+      console.log(render({
+        server: server.trim().replace(/\/+$/, ''),
+        workspace_id: active?.workspaceId ?? null,
+        source: active?.source ?? null,
+      }, ctx.format));
+      break;
+    }
+    default:
+      throw new Error(
+        `未知子命令: workspace ${sub}\n\n`
+        + '用法: xcart workspace list|info|create|use|current|rename|archive|restore|delete',
+      );
+  }
+}
+
+// ---------- family（产品族；**始终需要 scope**）----------
+async function cmdFamily(ctx: Ctx): Promise<void> {
+  const sub = ctx.positional[0] ?? 'list';
+  const f = ctx.flags;
+  // family 不豁免：读写的是某一空间内的分类数据
+  const scope = requireScope(`xcart family ${sub}`);
+
+  switch (sub) {
+    case 'list': {
+      const qs = new URLSearchParams();
+      if (f.has('include-archived') || f.has('includeArchived')) qs.set('includeArchived', 'true');
+      const suffix = qs.toString() ? `?${qs}` : '';
+      const rows = await api(`/api/product-families${suffix}`, 'GET', undefined, { command: `family ${sub}` });
+      if (!Array.isArray(rows)) throw new Error('产品族列表读取失败：服务端返回非数组');
+      console.log(render(rows.map((r: Record<string, unknown>) => ({
+        id: r.id,
+        name: r.name,
+        status: r.status,
+        products: r.product_count ?? 0,
+        note: r.note ?? '',
+      })), ctx.format));
+      break;
+    }
+    case 'info': {
+      const id = reqId(ctx.positional.slice(1), 'family info');
+      const data = await api(`/api/product-families/${encodeURIComponent(id)}`, 'GET', undefined, { command: `family ${sub}` });
+      // 跨空间 = 对当前空间「不存在」：与未知 id 同一可读错误，不泄露它属于别处
+      if (!isObj(data)) throw new Error(`产品族不存在: ${id}`);
+      console.log(render(data, ctx.format === 'table' ? 'json' : ctx.format));
+      break;
+    }
+    case 'create': {
+      const body: Record<string, unknown> = { name: req(f, 'name') };
+      const note = opt(f, 'note'); if (note !== undefined) body.note = note;
+      const provenance = opt(f, 'provenance'); if (provenance !== undefined) body.provenance = provenance;
+      const explicit = opt(f, 'workspace');
+      if (explicit !== undefined && explicit !== scope.workspaceId) {
+        throw new Error(`--workspace ${explicit} 与本次 scope ${scope.workspaceId} 不一致：族的归属空间取自 scope`);
+      }
+      const data = await api('/api/product-families', 'POST', body, { command: `family ${sub}` });
+      console.log(render(data, ctx.format));
+      break;
+    }
+    case 'update':
+    case 'rename': {
+      const id = reqId(ctx.positional.slice(1), `family ${sub}`);
+      const body: Record<string, unknown> = {};
+      const name = opt(f, 'name'); if (name !== undefined) body.name = name;
+      const note = opt(f, 'note'); if (note !== undefined) body.note = note;
+      if (!Object.keys(body).length) throw new Error(`用法: xcart family ${sub} <id> [--name] [--note]`);
+      const data = await api(`/api/product-families/${encodeURIComponent(id)}`, 'PATCH', body, { command: `family ${sub}` });
+      console.log(render(data, ctx.format));
+      break;
+    }
+    case 'archive':
+    case 'restore': {
+      const id = reqId(ctx.positional.slice(1), `family ${sub}`);
+      const data = await api(
+        `/api/product-families/${encodeURIComponent(id)}/${sub}`,
+        'POST',
+        {},
+        { command: `family ${sub}` },
+      );
+      console.log(render(data, ctx.format));
+      break;
+    }
+    case 'delete': {
+      const id = reqId(ctx.positional.slice(1), 'family delete');
+      const data = await api(`/api/product-families/${encodeURIComponent(id)}`, 'DELETE', undefined, { command: `family ${sub}` });
+      console.log(render(data, ctx.format));
+      break;
+    }
+    case 'add':
+    case 'remove': {
+      // 成员变更就是 product 的 familyId 写入（契约 §3）：没有专用成员端点
+      const familyId = ctx.positional[1];
+      const productId = opt(f, 'product', 'id') ?? ctx.positional[2];
+      if (sub === 'add' && !familyId) {
+        throw new Error('用法: xcart family add <familyId> --product <productId>');
+      }
+      if (!productId) {
+        throw new Error(`用法: xcart family ${sub}${sub === 'add' ? ' <familyId>' : ''} --product <productId>`);
+      }
+      const data = await api(
+        `/api/products/${encodeURIComponent(productId)}`,
+        'PATCH',
+        // remove 写 null（移出族），永远允许——归档族也能移出成员
+        { familyId: sub === 'add' ? familyId! : null },
+        { command: `family ${sub}` },
+      );
+      console.log(render(data, ctx.format));
+      break;
+    }
+    default:
+      throw new Error(
+        `未知子命令: family ${sub}\n\n`
+        + '用法: xcart family list|info|create|update|archive|restore|delete|add|remove',
+      );
+  }
+}
+
+// ---------- transfer（跨空间迁移：预检 + 原子提交）----------
+async function cmdTransfer(ctx: Ctx): Promise<void> {
+  const sub = ctx.positional[0];
+  const f = ctx.flags;
+  requireScope(`xcart transfer ${sub ?? ''}`);
+
+  if (sub === 'preflight') {
+    const productId = reqId(ctx.positional.slice(1), 'transfer preflight');
+    const target = req(f, 'target', 'target-workspace', 'targetWorkspaceId');
+    // 预检是**只读**的源空间视角：scope 仍是源空间，目标只作为查询参数；
+    // 绝不为了读目标而临时切换全局选择（那会污染并发请求的 scope）。
+    const data = await api(
+      `/api/products/${encodeURIComponent(productId)}/transfer-preflight?targetWorkspaceId=${encodeURIComponent(target)}`,
+      'GET',
+      undefined,
+      { command: 'transfer preflight' },
+    );
+    if (!isObj(data)) throw new Error(`产品不存在: ${productId}`);
+    if (ctx.format === 'json') {
+      console.log(JSON.stringify(data, null, 2));
+      return;
+    }
+    const blockers = Array.isArray(data.blockers) ? data.blockers : [];
+    const closure = isObj(data.closure) ? data.closure : {};
+    const ids = Array.isArray(closure.product_ids) ? closure.product_ids as string[] : [];
+    const lines = [
+      `# 迁移预检 — ${productId} → ${data.target_workspace_id ?? target}`,
+      '',
+      `判定: ${data.allowed ? '允许迁移' : '被阻断（提交会失败）'}`,
+      `源空间: ${data.source_workspace_id ?? '-'}`,
+      `闭包完整: ${closure.complete ? '是' : '否'}（需一并迁移 ${ids.length} 个：${ids.join(', ') || '-'}）`,
+      '',
+    ];
+    if (blockers.length) {
+      lines.push('阻断项:');
+      for (const b of blockers) {
+        lines.push(`  - [${b.code}] ${b.message}（${b.entity_type} ${b.entity_id}）`);
+      }
+      lines.push('');
+    }
+    console.log(lines.join('\n'));
+    return;
+  }
+
+  if (sub === 'commit') {
+    const requested = splitList(opt(f, 'products', 'product-ids', 'productIds'));
+    if (!requested?.length) {
+      throw new Error(
+        '用法: xcart transfer commit --products id1,id2 --target <workspaceId> [--family <familyId>]\n'
+        + '  必须显式列出完整闭包：服务端不会替你补全（缺项会 409 incomplete_closure）',
+      );
+    }
+    const target = req(f, 'target', 'target-workspace', 'targetWorkspaceId');
+    const familyRaw = opt(f, 'family', 'familyId');
+    const body: Record<string, unknown> = {
+      productIds: requested,
+      targetWorkspaceId: target,
+      // 省略 --family 与显式 null 都是「目标空间未归族」；原族留在源空间
+      familyId: familyRaw === undefined || familyRaw === '' || familyRaw === 'none' ? null : familyRaw,
+    };
+    const data = await api('/api/product-transfers', 'POST', body, { command: 'transfer commit' });
+    console.log(render(data, ctx.format));
+    return;
+  }
+
+  throw new Error(
+    `未知子命令: transfer ${sub ?? ''}\n\n用法: xcart transfer preflight <productId> --target <workspaceId>\n`
+    + '        xcart transfer commit --products id1,id2 --target <workspaceId> [--family <familyId>]',
+  );
+}
+
 // ─── 入口 ─────────────────────────────────────────────────────
 function helpText(): string {
   return `xcart — X-Cartographer CLI (v${VERSION})
 
 用法: xcart <command> [subcommand] [options]
 
+工作空间（隔离边界；docs/design/workspaces-implementation-contract.md）
+  xcart workspace list                            # 全部空间 + 计数；* 标出当前选择（免 scope）
+  xcart workspace info <id>                       # 单空间详情（免 scope）
+  xcart workspace create --name <n> [--note] [--provenance]        （免 scope）
+  xcart workspace use <id>                        # 为当前 server 持久选择（免 scope；仅此命令写配置）
+  xcart workspace current                          # 当前生效 scope 及来源（flag/env/config）
+  xcart workspace rename <id> --name <n> | --note <n>              （免 scope）
+  xcart workspace archive <id> | restore <id>      # 归档=整空间只读；非空不可删（免 scope）
+  xcart workspace delete <id>                      # 仅空空间，且至少留一个 active（免 scope）
+
+  scope 解析（业务命令全部必需）：--workspace > XCART_WORKSPACE_ID > 按 server 的配置
+  缺失即本地失败，不按 product id 反推、不回退全量；旧网关（GET /api/workspaces 404）报
+  workspace_scope_unsupported，绝不降级为无 scope 请求。
+
+产品族（**始终需要 scope**；族归档保留成员、禁新增、可移出）
+  xcart family list [--include-archived]           # 当前空间的族
+  xcart family info <id>                          # 跨空间与未知 id 同为「不存在」
+  xcart family create --name <n> [--note]
+  xcart family update <id> [--name] [--note] | archive <id> | restore <id> | delete <id>
+  xcart family add <familyId> --product <productId>    # = product PATCH familyId
+  xcart family remove --product <productId>            # familyId=null（移出族，永远允许）
+
+跨空间迁移（预检只读；提交必须显式完整闭包，单事务、失败回滚）
+  xcart transfer preflight <productId> --target <workspaceId>
+                                                  # 阻断项/闭包/关系(全状态)/依赖(正反向)/证据计数/资料
+  xcart transfer commit --products id1,id2 --target <workspaceId> [--family <familyId>]
+                                                  # 服务端不补全闭包；缺项 → 409 incomplete_closure
+
 产品 / 项目
   xcart product list
+  xcart product directory                        # 五列：英文名 | 中文名 | 命名思路 | 本质 | 技术栈（技术栈只读，来自 ADR）
+  xcart product profile get <id>                 # 三项资料 + 本质 + 只读技术栈
+  xcart product profile set <id> [--english-name] [--chinese-name] [--naming-rationale] [--description]
+                                                 # 空串 = 清空该字段；未提交字段保留
   xcart project info --id <id>
-  xcart project create --name <name> [--description] [--tech-stack a,b]
-  xcart project update <id> [--name] [--description]
+  xcart product create --name <n> [--description] [--tech-stack a,b] [--family <id>|none]
+                                                # workspace 取自 scope（--workspace-id 若给必须一致）
+  xcart product update <id> [--name] [--description] [--family <id>|none]
+                                                # 不能改 workspace（换空间走 transfer）
   xcart project delete <id>
 
 用户活动（故事地图骨干列；journey 为 deprecated alias）
@@ -1660,14 +2799,31 @@ function helpText(): string {
   xcart adr current --project <id>              # 当前态（按 seq 折叠 accepted ADR 的 changes）
   xcart adr as-of-milestone <milestoneId>       # 截至里程碑锚点的架构态
 
+产品关系（能力供需；docs/design/product-portfolio.md）
+  xcart relation list [--product <id>] [--direction outgoing|incoming|both] [--kind <k>] [--status active|planned|retired|all]
+                                                # 缺省 active；incoming=该产品为提供方
+  xcart relation info <id>                      # 未知 id 报可读错误（服务端返回 null）
+  xcart relation create --consumer <id> --provider <id> --kind uses_library|calls_service|consumes_data \
+      --name <n> --basis <依据> --reason <r> [--description] [--status planned|active] [--provenance] [--idempotency-key <k>]
+                                                # 新建缺省 planned；--status active 必须有 --basis
+  xcart relation update <id> --expected-revision <n> --reason <r> [--description] [--basis] [--status active] [--provenance] [--idempotency-key <k>]
+  xcart relation retire <id> --expected-revision <n> --reason <r> [--idempotency-key <k>]
+                                                # 写请求回执含 idempotency_key：未知结果重试请复用它（勿换新键）
+                                                # 关系无物理删除；--expected-revision 不符返回 409
+
+变更前复核（直接使用方）
+  xcart product consumers <productId>           # 该产品作为提供方的 active 使用方（planned 单列，retired 不出现）
+                                                # 一跳；同使用方多条关系归并但保留每条 ID/依据；未知 id 报可读错误
+                                                # 空结果 = 登记范围内无匹配，不代表无影响；命令不写任何实体
+
 状态历史
-  xcart status history <entityId>
+  xcart status history <entityId>                # 关系事件含修订号与前后变化（table/JSON 均可读）
   xcart status all
   xcart status ratify <story|system_module|user_activity|product|user_task|milestone> <id> --reason "…"
                                                 # 约束写入的人事追认（§6.7 方案 B；理由必填）
 
 上下文 / 总览
-  xcart context export <projectId>              # 项目全景 Markdown（供 LLM）
+  xcart context export <projectId>              # 项目全景 Markdown（供 LLM；含直接协作关系节）
   xcart overview --project <id>                 # 项目总览统计
   xcart trace <story|module|adr> <id>           # 约束追溯链（意图→结构→规矩→实现）
   xcart ctx <taskId>                            # 任务上下文切片（Agent 动工前必读）
@@ -1678,6 +2834,7 @@ Skills
 
   --server, -s <url>   gateway 地址（优先级: flag > config.toml > $XCART_API_URL > http://localhost:8787）
   --token, -t <token> API Token（优先级: flag > config.toml > $XCART_API_TOKEN）
+  --workspace, -w <id> 本次请求的内容 scope（业务命令必需；优先级高于 env 与配置）
   --format, -f <fmt>   table | json | markdown（默认 table）
   --help, -h / --version, -v
 
@@ -1700,12 +2857,34 @@ Agent 使用提示
 async function main() {
   const args = process.argv.slice(2);
   if (args.includes('--version') || args.includes('-v')) {
+    /**
+     * 纯文本保持 `xcart <version>`（既有脚本按此解析，不改契约）；
+     * 需要可核对的构建身份时用 `--version --format json`：commit/builtAt/source 齐全。
+     * 单文件分发下这是唯一能回答「这份二进制来自哪个 commit」的途径。
+     */
+    if (args.includes('--format') || args.some((a) => a.startsWith('--format='))) {
+      const fmtIdx = args.findIndex((a) => a === '--format');
+      const fmt = args.find((a) => a.startsWith('--format='))?.slice('--format='.length)
+        ?? (fmtIdx >= 0 ? args[fmtIdx + 1] : undefined);
+      if (fmt === 'json') {
+        console.log(JSON.stringify({
+          name: 'xcart',
+          version: BUILD.version,
+          commit: BUILD.commit,
+          built_at: BUILD.builtAt,
+          build_source: BUILD.source,
+        }, null, 2));
+        return;
+      }
+    }
     console.log(`xcart ${VERSION}`);
     return;
   }
   const { flags, boolFlags, positional } = parseArgs(args);
   if (flags.has('server')) server = flags.get('server')!;
   if (flags.has('token')) token = flags.get('token')!;
+  // scope 在 server 之后解析：配置里的选择按 server 分区，先定 server 才知道读哪一格
+  if (flags.has('workspace')) scopeFlag = flags.get('workspace')!;
   const requestedFormat = flags.get('format') ?? flags.get('f');
   const format: Format = requestedFormat === 'json' || requestedFormat === 'markdown'
     ? requestedFormat
@@ -1741,10 +2920,14 @@ async function main() {
       case 'milestone': await cmdMilestone(ctx); break;
       case 'module': await cmdModule(ctx); break;
       case 'adr': await cmdAdr(ctx); break;
+      case 'relation': await cmdRelation(ctx); break;
       case 'status': await cmdStatus(ctx); break;
       case 'overview': await cmdOverview(ctx); break;
       case 'trace': await cmdTrace(ctx); break;
       case 'ctx': await cmdCtx(ctx); break;
+      case 'workspace': await cmdWorkspace(ctx); break;
+      case 'family': await cmdFamily(ctx); break;
+      case 'transfer': await cmdTransfer(ctx); break;
       case 'context': {
         const sub = rest[0];
         if (sub === 'export') {

@@ -14,86 +14,62 @@ import { afterAll, beforeAll, describe, expect, it } from 'bun:test';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createHarness, type Harness } from './support/harness';
 
-interface SentRequest {
-  method: string;
-  path: string;
-  body: Record<string, unknown> | null;
-}
-
-const sent: SentRequest[] = [];
-let server: ReturnType<typeof Bun.serve>;
+/**
+ * 所有 CLI 测试经共享 harness：它回放 /api/workspaces（能力探测判据）、记录每条
+ * 请求的 X-Workspace-Id、并隔离 XDG_CONFIG_HOME（绝不写真实配置）。
+ */
+let harness: Harness;
 let baseUrl: string;
 
 beforeAll(() => {
-  server = Bun.serve({
-    port: 0, // 随机端口，避免与开发/其他测试冲突
-    async fetch(req) {
-      const url = new URL(req.url);
-      let body: Record<string, unknown> | null = null;
-      if (req.method !== 'GET' && req.method !== 'DELETE') {
-        body = (await req.json().catch(() => null)) as Record<string, unknown> | null;
-      }
-      sent.push({ method: req.method, path: url.pathname, body });
-      // 真实服务端对「查不到」返回 200 + null（不是 404）——按同样契约回放，
-      // 否则「不存在的 id」类缺陷在测试里永远复现不出来。
-      const last = url.pathname.split('/').pop() ?? '';
-      if (last.endsWith('9999') || last === 'PROD-999') return Response.json(null);
-      return Response.json({ id: 'ECHO', ok: true });
-    },
+  harness = createHarness((url) => {
+    // 真实服务端对「查不到」返回 200 + null（不是 404）——按同样契约回放，
+    // 否则「不存在的 id」类缺陷在测试里永远复现不出来。
+    const last = url.pathname.split('/').pop() ?? '';
+    if (last.endsWith('9999') || last === 'PROD-999') return Response.json(null);
+    return Response.json({ id: 'ECHO', ok: true });
   });
-  baseUrl = `http://localhost:${server.port}`;
+  baseUrl = harness.baseUrl;
 });
 
 afterAll(() => {
-  server.stop(true);
+  harness.stop();
 });
-
-/** 跑真 CLI 子进程（经 bun），返回它发出的请求（清空上一次记录） */
+let sent: Harness['sent'] = [];
 
 /** 同 runCli，但带回退出码与输出——用于断言「报错而非静默/崩溃」 */
-async function runCliResult(args: string[]): Promise<{ reqs: SentRequest[]; exitCode: number; stderr: string; stdout: string }> {
-  sent.length = 0;
-  const cliPath = new URL('../index.ts', import.meta.url).pathname;
-  const proc = Bun.spawn(['bun', 'run', cliPath, '--server', baseUrl, ...args], {
-    stdout: 'pipe',
-    stderr: 'pipe',
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  return { reqs: [...sent], exitCode, stderr, stdout };
+async function runCliResult(args: string[]) {
+  const result = await harness.run(args);
+  // 这些用例断言「业务请求」的条数与内容；能力探测（GET /api/workspaces）不计入
+  const business = result.reqs.filter((r) => r.path !== '/api/workspaces');
+  sent = business;
+  return { ...result, reqs: business };
 }
-async function runCli(args: string[]): Promise<SentRequest[]> {
-  sent.length = 0;
-  const cliPath = new URL('../index.ts', import.meta.url).pathname;
-  const proc = Bun.spawn(['bun', 'run', cliPath, '--server', baseUrl, ...args], {
-    stdout: 'ignore',
-    stderr: 'ignore',
-  });
-  await proc.exited;
-  return [...sent];
+async function runCli(args: string[]) {
+  return (await runCliResult(args)).reqs;
 }
 
+/**
+ * 配置/环境变量用例：**不**注入 --workspace，让 scope 真的来自 env 或 config
+ * （否则 flag 永远压过它们，优先级根本没被验证）。useConfig 时也不注入 --server，
+ * 由测试自己的 config.toml 提供 server。
+ */
 async function runCliWithEnv(
   args: string[],
   env: Record<string, string | undefined>,
-): Promise<{ reqs: SentRequest[]; exitCode: number; stderr: string; stdout: string }> {
-  sent.length = 0;
-  const cliPath = new URL('../index.ts', import.meta.url).pathname;
-  const proc = Bun.spawn(['bun', 'run', cliPath, ...args], {
-    stdout: 'pipe',
-    stderr: 'pipe',
+  options: { serverFromConfig?: boolean } = {},
+) {
+  const result = await harness.run(args, {
     env,
+    workspaceFlag: null,
+    withServer: !options.serverFromConfig,
   });
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  return { reqs: [...sent], exitCode, stderr, stdout };
+  // 同样只断言业务请求：能力探测不是被测行为
+  const business = result.reqs.filter((r) => r.path !== '/api/workspaces');
+  sent = business;
+  return { ...result, reqs: business };
 }
 
 describe('CLI version', () => {
@@ -128,15 +104,18 @@ describe('CLI TOML 配置与旧配置迁移', () => {
       mkdirSync(join(configHome, 'xcart'));
       writeFileSync(
         join(configHome, 'xcart', 'config.toml'),
-        `server = "${baseUrl}"\ntoken = "toml-token"\n`,
+        `server = "${baseUrl}"\ntoken = "toml-token"\n\n[workspaces]\n"${baseUrl}" = "WS-TEST"\n`,
       );
       const result = await runCliWithEnv(['product', 'list'], {
         ...process.env,
         XDG_CONFIG_HOME: configHome,
         XCART_API_URL: 'http://127.0.0.1:1',
-      });
+      }, { serverFromConfig: true });
       expect(result.exitCode).toBe(0);
-      expect(result.reqs).toEqual([{ method: 'GET', path: '/api/products', body: null }]);
+      // scope 来自配置（按 server 分区），证明 config 是第三优先级且真的进了 header
+      expect(result.reqs).toEqual([
+        { method: 'GET', path: '/api/products', body: null, workspace: 'WS-TEST' },
+      ]);
     } finally {
       rmSync(configHome, { recursive: true, force: true });
     }
@@ -154,15 +133,20 @@ describe('CLI TOML 配置与旧配置迁移', () => {
         ...process.env,
         XDG_CONFIG_HOME: configHome,
         XCART_API_URL: 'http://127.0.0.1:1',
-      });
+        // 旧 key=value 配置无法表达按 server 的 workspace 选择，用 env 提供 scope
+        XCART_WORKSPACE_ID: 'WS-ENV',
+      }, { serverFromConfig: true });
       expect(result.exitCode).toBe(0);
-      expect(result.reqs).toEqual([{ method: 'GET', path: '/api/products', body: null }]);
+      expect(result.reqs).toEqual([
+        { method: 'GET', path: '/api/products', body: null, workspace: 'WS-ENV' },
+      ]);
       expect(readFileSync(legacyPath, 'utf8')).toContain(`server=${baseUrl}`);
       expect(readFileSync(tomlPath, 'utf8')).toBe(`server = "${baseUrl}"\ntoken = "legacy-token"\n`);
     } finally {
       rmSync(configHome, { recursive: true, force: true });
     }
   });
+
 
   it('拒绝无效 TOML，且不发送请求', async () => {
     const configHome = mkdtempSync(join(tmpdir(), 'xcart-config-invalid-test-'));
@@ -278,7 +262,7 @@ describe('CLI flag 接线：宣传的 flag 必须真的进请求体', () => {
   it('task claim 将 reason 送入原子认领端点', async () => {
     const reqs = await runCli(['task', 'claim', 'T1', '--reason', '依赖已完成']);
     expect(reqs).toEqual([
-      { method: 'POST', path: '/api/dev-tasks/T1/claim', body: { reason: '依赖已完成' } },
+      { method: 'POST', path: '/api/dev-tasks/T1/claim', body: { reason: '依赖已完成' }, workspace: 'WS-TEST' },
     ]);
   });
 
@@ -317,8 +301,14 @@ describe('activity info existence lookup', () => {
     expect(exitCode).toBe(0);
     expect(stderr).toBe('');
     expect(reqs).toEqual([
-      { method: 'GET', path: '/api/user-activities/ACT-1', body: null },
-      { method: 'GET', path: '/api/stories', body: null },
+      { method: 'GET', path: '/api/user-activities/ACT-1', body: null, workspace: 'WS-TEST' },
+      {
+        method: 'GET',
+        path: '/api/stories',
+        query: { activityId: 'ACT-1' },
+        body: null,
+        workspace: 'WS-TEST',
+      },
     ]);
     expect(JSON.parse(stdout)).toEqual({ activity_id: 'ACT-1', stories: [] });
   });
@@ -329,7 +319,7 @@ describe('activity info existence lookup', () => {
     expect(exitCode).not.toBe(0);
     expect(stderr).toContain('活动不存在: ACT-9999');
     expect(reqs).toEqual([
-      { method: 'GET', path: '/api/user-activities/ACT-9999', body: null },
+      { method: 'GET', path: '/api/user-activities/ACT-9999', body: null, workspace: 'WS-TEST' },
     ]);
   });
 });
@@ -461,7 +451,7 @@ describe("Agent claim identity wiring", () => {
         "--session-id",
         "explicit-session",
       ],
-      { ...process.env, XCART_AGENT_ID: "env-agent", XCART_SESSION_ID: "env-session" },
+      { ...process.env, XCART_AGENT_ID: "env-agent", XCART_SESSION_ID: "env-session", XCART_WORKSPACE_ID: "WS-TEST" },
     );
     expect(result.exitCode).toBe(0);
     expect(result.reqs[0]?.body).toEqual({
@@ -474,13 +464,19 @@ describe("Agent claim identity wiring", () => {
   it("uses stable environment identity without flags", async () => {
     const result = await runCliWithEnv(
       ["--server", baseUrl, "task", "claim", "TASK-1", "--reason", "start"],
-      { ...process.env, XCART_AGENT_ID: "codex", XCART_SESSION_ID: "stable-session" },
+      { ...process.env, XCART_AGENT_ID: "codex", XCART_SESSION_ID: "stable-session", XCART_WORKSPACE_ID: "WS-TEST" },
     );
     expect(result.exitCode).toBe(0);
     expect(result.reqs[0]?.body).toMatchObject({ agentId: "codex", sessionId: "stable-session" });
   });
   it("keeps legacy claims usable but warns; rejects incomplete identity before sending", async () => {
-    const env = { ...process.env, XCART_AGENT_ID: undefined, XCART_SESSION_ID: undefined };
+    // 身份与 scope 是两件事：这里验证身份缺失的行为，scope 用 env 提供以免混淆失败原因
+    const env = {
+      ...process.env,
+      XCART_AGENT_ID: undefined,
+      XCART_SESSION_ID: undefined,
+      XCART_WORKSPACE_ID: "WS-TEST",
+    };
     const legacy = await runCliWithEnv(
       ["--server", baseUrl, "task", "claim", "TASK-1", "--reason", "start"],
       env,

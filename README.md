@@ -65,40 +65,154 @@ bun run test
 
 `xcart` 是 X-Cartographer 的命令行接口，直接操作 Gateway REST API。
 
+### 安装（终端用户：联网，无需 clone、无需 npm 账号）
+
+**前置**：`bun`（运行时与打包器）、`git`（把 ref 解析成 commit）、`tar`（解包快照）。
+Windows 建议在 WSL/Git Bash 下执行；`git`/`tar` 缺失时安装器会直接报错退出，不会半装。
+
+安装器从 GitHub 取**指定 commit 的快照**，在临时目录里打包并自检，最后原子切换到目标前缀。
+CLI 与 Skills 来自**同一个 commit**，可反复升级/回滚。
+
 ```bash
-# 开发环境调用（仓库内）
+# 1) 抓取安装器到临时文件（不需要 clone 仓库）
+INSTALLER="$(mktemp -t xcart-install).ts"
+curl -fsSL https://raw.githubusercontent.com/xartifact/x-cartographer/feat/core/scripts/install-xcart.ts -o "$INSTALLER"
+
+# 2) 安装默认分支最新提交（安装器自身会再把分支解析成 40 位 commit）
+bun "$INSTALLER"
+
+# 3) 固定到某个版本（分支 / tag / 40 位 commit 均可，都会被解析成 SHA 记入 manifest）
+bun "$INSTALLER" --ref <sha|tag|branch>
+
+# 4) 自定义前缀（默认 ~/.local/share/xcart/cli）
+bun "$INSTALLER" --prefix "$HOME/.local/bin/xcart-cli"
+```
+
+安装完成后，让入口进 PATH（默认前缀时）：
+
+```bash
+# 方式 A：把安装器的 bin 目录加入 PATH
+export PATH="$HOME/.local/share/xcart/cli/bin:$PATH"   # 建议写进 ~/.zshrc / ~/.bashrc
+
+# 方式 B：链接到已在 PATH 中的 ~/.local/bin
+ln -sf "$HOME/.local/share/xcart/cli/bin/xcart" "$HOME/.local/bin/xcart"
+
+# 同步 Agent 用的 Skills（与 CLI 同 commit）
+xcart skill install
+```
+
+> 若 PATH 上已有 `bun link` 的开发用 `xcart`，它会**先**命中。安装器只提示、不写穿该链接；
+> 要么把上面的 bin 目录放到 PATH 更前面，要么自行移除开发链接。
+
+#### 升级与回滚
+
+```bash
+# 升级到最新（重跑同一条命令即可；同 commit 重装是幂等的）
+INSTALLER="$(mktemp -t xcart-install).ts"
+curl -fsSL https://raw.githubusercontent.com/xartifact/x-cartographer/feat/core/scripts/install-xcart.ts -o "$INSTALLER"
+bun "$INSTALLER"
+
+# 固定/回滚到某个 commit（重新 --ref 旧 commit 即手动回滚）
+bun "$INSTALLER" --ref <old-sha>
+
+# 核对当前装的是哪个 commit
+xcart --version                  # 纯文本：xcart <version>（既有脚本契约不变）
+xcart --version --format json    # { version, commit, built_at, build_source }
+```
+
+回滚后建议再跑一次 `xcart skill install`，让 Skills 与 CLI 回到同一 commit。
+任一步失败都不会破坏现有安装（新内容先落 staging，成功后才原子切换）。
+
+安装布局（版本并存，可回滚）：
+
+```
+<prefix>/versions/<commit>/{xcart.js, build-manifest.json, skills/}
+<prefix>/current        → versions/<commit>          # 唯一切换点（原子替换）
+<prefix>/bin/xcart      → ../current/xcart.js        # 稳定入口，不随版本变化
+```
+
+`bin/xcart` **始终**指向 `../current/xcart.js`，切换版本只替换 `current`：
+因此若切换中途失败，入口仍解析到旧版本，不会出现「命令报失败、入口却已换」的状态。
+首次安装若 `current` 建不出来，入口也不会被创建。
+
+- **失败保留旧版本**：下载/打包/自检任一步失败都不会动现有安装。
+- **不碰你的配置**：安装器不读不写 `~/.config/xcart/*`，也不打印 token。
+- **不覆盖开发链接**：若 PATH 上的 `xcart` 是 `bun link` 的开发符号链接，安装器只提示，
+  不会写穿它（那会改动他人工作树）。
+
+> **前置要求**：新 CLI 强制工作空间 scope，需要**支持 workspace 能力的 Gateway**
+> （`GET /api/workspaces` 存在）。对旧网关它会明确报 `workspace_scope_unsupported`
+> 并**拒绝降级**为无 scope 请求——这是隔离设计，不是故障。
+> 部署 workspace 之前的旧板可继续使用既有冻结 CLI。
+
+### 开发者安装（仓库内）
+
+```bash
+# 直接跑源码（不安装）
 bun run --cwd apps/cli src/index.ts <command> ...
 
-# 全局安装为 xcart 命令（仓库内）
+# 或链接为全局命令（仅开发机；全局命令即工作树源码，改动立即生效）
 cd apps/cli && bun link
 
-# 直接可执行（脚本解析推荐加 --format json）
-xcart project list
-xcart project info --id <projectId>
-xcart activity list --project <productId>      # 用户活动（故事地图骨干；journey 为过时别名）
-xcart story list --activity <activityId>
-xcart story create --activity <activityId> --title "..." --priority high
-xcart task list --story <storyId>
-xcart task next --project <projectId>          # 下一个可执行任务
-xcart task claim <taskId> --reason "开始"       # 原子认领：仅 todo 且依赖已完成时转为 in_progress（否则 409）
-xcart task status <taskId> done --expected-status in_progress   # CAS 乐观锁：防并发状态冲突（不符返回 409）
-xcart milestone list --project <projectId>
-xcart module list --project <projectId>        # 系统模块目录（技术宪法的结构词汇）
-xcart adr current --project <projectId>        # 当前生效技术宪法（架构原则/技术栈/模块）
-xcart adr create --project <projectId> --title <t> --context <c> --decision <d> --file changes.json
-xcart overview --project <projectId>           # 项目总览（含技术宪法计数）
-xcart context export <projectId>               # 全景 Markdown（含技术宪法节，供 LLM）
-xcart ctx <taskId>                             # 任务上下文切片（意图/结构/规矩/依赖）
-xcart trace <story|module|adr> <id>            # 约束追溯链
-xcart skill install                            # 安装 Skills 到用户级 ~/.agents/skills
+# 产出可分发单文件包到 apps/cli/dist
+bun run apps/cli/scripts/pack.ts
+```
+
+> 不要把 `bun link` 当终端用户安装方式：那会让全局命令等于某人的未提交编辑。
+> 无 `node_modules` 的干净 checkout 也能打包（构建时用 tsconfig override 把
+> `@x-cartographer/shared` 指向本仓源码，无需 `pnpm install`）。
+
+### 常用命令（脚本解析推荐加 `--format json`）
+
+所有业务命令都在**工作空间**内执行（`--workspace` > `XCART_WORKSPACE_ID` > 配置文件）。
+先发现并选择空间，再操作产品子树：
+
+```bash
+# 工作空间（免 scope）：发现、选择、确认当前
+xcart workspace list                              # 全部空间 + 产品/族计数，* 标出当前选择
+xcart workspace use <workspaceId>                 # 为当前 server 持久选择
+xcart workspace current                           # 当前生效 scope 及来源（flag/env/config）
+
+# 产品（需 scope；换空间只能走迁移，不能 update）
+xcart product list --workspace <workspaceId>
+xcart product info <productId> --workspace <workspaceId>
+xcart product directory --workspace <workspaceId>  # 五列资料对比表
+
+# 用户活动 / 故事 / 研发任务（均需 scope）
+xcart activity list --product <productId> --workspace <workspaceId>
+xcart story list --activity <activityId> --workspace <workspaceId>
+xcart story create --activity <activityId> --title "..." --priority high --workspace <workspaceId>
+xcart dev-task list --product <productId> --workspace <workspaceId>
+xcart dev-task next --product <productId> --workspace <workspaceId>   # 下一个可执行任务
+xcart dev-task claim <taskId> --reason "开始"                          # 原子认领；条件不符返回 409
+
+# 状态流转必须带原因（写入 status history）
+xcart dev-task status <taskId> in_review --reason "实现完成，待评审"
+xcart story status <storyId> accepted --reason "验收通过"
+
+# 技术宪法 / 总览 / 上下文
+xcart adr current --product <productId> --workspace <workspaceId>
+xcart overview --project <productId> --workspace <workspaceId>
+xcart context export <productId> --workspace <workspaceId>
+xcart trace story <storyId> --workspace <workspaceId>       # module 需再给 --product
+xcart ctx <taskId> --workspace <workspaceId>
+
+# 产品族与迁移（族始终需 scope）
+xcart family list --workspace <workspaceId>
+xcart transfer preflight <productId> --target <workspaceId> --workspace <workspaceId>
+
+xcart skill install                               # 同步 Skills 到用户级 ~/.agents/skills
 xcart --help
 ```
+
+> 旧扁平入口（如 `xcart project ...`）已返回 **410**，请改用上表的现行命令。
 
 **全局选项 / 环境变量**
 
 | 项 | 说明 |
 |---|---|
-| `--server / -s <url>` 或 `XCART_API_URL` | Gateway 地址（默认 `http://localhost:8787`） |
+| `--server / -s <url>` | Gateway 地址（优先级最高） |
+| `XCART_API_URL` | Gateway 地址（**低于配置文件**，见下方优先级说明） |
 | `--token / -t <token>` 或 `XCART_API_TOKEN` | API Token（Gateway 启用认证时需要） |
 | `--format / -f table\|json\|markdown` | 输出格式（脚本解析用 `json`） |
 
@@ -110,7 +224,13 @@ server = "http://100.80.110.125:8787"
 # token = "<gateway-token>"
 ```
 
-优先级为命令行 flag > `config.toml` > 环境变量 > 默认值。已有 `~/.config/xcart/config`
+**实际优先级（高 → 低）**：`--server` flag > `config.toml` 的 `server` > `XCART_API_URL` > `http://localhost:8787`。
+
+注意这是**当前实现**的行为，与常见 12-Factor 直觉（env 高于文件）相反：
+只要配置文件里写过 `server`，`XCART_API_URL` 就会被静默忽略。CI/临时脚本要指向别的
+网关时，请显式传 `--server`。（如需改变该优先级属行为变更，需单独决策，不在安装改造范围内。）
+
+已有 `~/.config/xcart/config`
 的 `key=value` 配置会在首次运行新 CLI 时自动写出等价的 `config.toml`；旧文件保留以兼容旧 CLI。
 完整命令树与语义见 `apps/cli/src/index.ts` 顶部用法说明，以及各 SKILL.md。
 
@@ -133,6 +253,14 @@ server = "http://100.80.110.125:8787"
 xcart skill install                # 默认复制到用户级 ~/.agents/skills
 xcart skill install --dir <path>   # 或复制到自定义目标目录（如 ~/.claude/skills）
 ```
+
+- Skills **随 CLI 同 commit 分发**：安装器把 `skills/` 放进版本目录，`skill install`
+  从包内读取（不再依赖「上溯仓库根」，因此安装后的 CLI 同样可用）。
+- **升级 CLI 后请重跑 `xcart skill install`**：否则用户级副本仍是旧契约（例如缺少
+  workspace scope 说明），Agent 会按旧方式调用并失败。命令回执里的 `updated_stale`
+  会指出哪些副本与源不同。
+- 若你手改过已安装的 skill，覆盖前会自动备份到 `<目标>/.xcart-backup/<时间戳>/`，
+  备份路径在回执的 `backups` 字段里。
 
 ## 设计哲学
 

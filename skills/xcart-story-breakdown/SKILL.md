@@ -10,6 +10,14 @@ description: 在 X-Cartographer 中维护用户活动（activity）与用户故�
 ## 命令
 
 ```bash
+# 全部命令需要工作空间 scope：--workspace <id> 或 XCART_WORKSPACE_ID 或 `workspace use` 选中的配置
+# 缺 scope 本地失败（不按 product id 反推、不回退全量）。发现空间：xcart workspace list
+# 产品族（同空间内的生态归属，**始终需 scope**）：
+xcart family list [--include-archived]
+xcart family create --name <n> [--note]        # 归属空间取自 scope
+xcart family add <familyId> --product <productId>   # 加入族
+xcart family remove --product <productId>           # 移出族（familyId=null，永远允许）
+
 # 用户活动（活动=故事地图骨干列；`journey` 是 deprecated alias，新代码用 `activity`）
 xcart activity list --product <productId>
 xcart activity info <activityId>                      # 该活动下的故事（别名 journey info）

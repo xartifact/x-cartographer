@@ -10,6 +10,9 @@ description: 在 X-Cartographer 中管理研发任务（DevTask）：创建/查�
 ## 命令
 
 ```bash
+# 所有命令都需要工作空间 scope（--workspace / XCART_WORKSPACE_ID / `workspace use` 选中的配置）
+# 缺 scope 会本地失败；这是隔离边界，不是可选参数。发现空间：xcart workspace list
+
 # 两种锚定（domain-model §2.5）：① --story = 有用户价值的工作项
 #                          ② --product + --module-id = 工程治理类（重构/技术债，不进故事地图）
 xcart dev-task list --story <storyId> | --product <productId> | --module-id <slug>
@@ -49,6 +52,9 @@ xcart status history <taskId>                        # 状态变更历史（含�
 - 认证：若 gateway 已启用 API Token，通过 `--token <token>` 或环境变量 `XCART_API_TOKEN` 提供；未配置 token 时免认证（本地开发）。
 - 服务地址：优先写 `~/.config/xcart/config.toml` 的 `server = "<url>"`；`--server <url>` 可单次覆盖，其后才是环境变量 `XCART_API_URL` 与默认值。旧 `~/.config/xcart/config` 的 key=value 文件在首次运行时自动迁移为 TOML，旧文件保留。
 - 输出：加 `--format json` 获得可解析 JSON（脚本/agent 解析推荐）；默认 table。
+- 工作空间 scope：任务命令必须在某个 workspace 内执行（`--workspace <id>` > `XCART_WORKSPACE_ID` > 按 server 的配置）。
+  缺 scope 本地失败、不按 product id 反推、不回退全量；`task next` / `task summary` / `claim` 都只在本空间内计算。
+  跨空间搬运任务是**禁止**的（依赖必须同空间）；产品换空间走 `xcart transfer`，不是改任务。
 
 ## 关键语义（务必遵守）
 
