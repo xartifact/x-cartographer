@@ -12,7 +12,7 @@
 import { ensureDb, rowsOf, bumpSequenceTo, type DbInstance } from '@x-cartographer/db';
 import { sql } from 'drizzle-orm';
 
-const remoteUrl = process.argv[2] ?? 'http://100.80.110.125:8787';
+const remoteUrl = process.argv[2] ?? 'https://x-cartographer.ts.xartifact.dev';
 let db: DbInstance;
 
 const q = async <T = Record<string, unknown>>(s: string): Promise<T[]> =>

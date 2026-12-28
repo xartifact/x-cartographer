@@ -6,7 +6,7 @@
 
 ```bash
 mkdir -p /tmp/prod-backup && cd /tmp/prod-backup
-G=http://100.80.110.125:8787   # 生产网关
+G=https://x-cartographer.ts.xartifact.dev   # 生产网关
 curl -s "$G/api/projects" > projects.json
 curl -s "$G/api/tasks/all" > tasks-all.json
 for P in $(jq -r '.[].id' projects.json); do

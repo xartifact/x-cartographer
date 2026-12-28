@@ -4,7 +4,7 @@
 
 
 > 状态: 已批准（2026-08-16）
-> 前置: x-llm-gateway 已更名 x-herald，服务地址 `100.80.110.125:5005`
+> 前置: x-llm-gateway 已更名 x-herald，服务地址 `https://x-herald.ts.xartifact.dev`
 
 ## 1. 目标
 
@@ -49,7 +49,7 @@ export async function piGenerateText(config, system, prompt): Promise<string> {
 
 ### 3.4 `apps/server/src/lib/llm.ts` 改造
 - `chatCompletion()` 分支：`provider === X_HERALD` → 走 pi-adapter；否则保留原 fetch（兼容 OpenAI/Anthropic）
-- `getProviderConfig()` 支持 x-herald（baseUrl 默认 `http://100.80.110.125:5005/api/v1`）
+- `getProviderConfig()` 支持 x-herald（baseUrl 默认 `https://x-herald.ts.xartifact.dev/api/v1`）
 - `testConnection()` 适配 x-herald
 
 ### 3.5 配置页（设置页 + settings 路由）
@@ -71,7 +71,7 @@ POST /api/llm/analyze-requirements
         ↓
 llm.ts generateJson() → chatCompletion(provider=X_HERALD)
         ↓
-pi-adapter: discoverModels(100.80.110.125:5005) → 选模型
+pi-adapter: discoverModels(x-herald.ts.xartifact.dev) → 选模型
         ↓
 createAgentSession + prompt → finalMessage
         ↓
@@ -92,7 +92,7 @@ parseJsonLoose + zod 校验 → 结构化结果
 
 | 风险 | 缓解 |
 |---|---|
-| 100.80.110.125 需真实 key | 用户配置页填；UNAUTHORIZED 时提示 |
+| x-herald.ts.xartifact.dev 需真实 key | 用户配置页填；UNAUTHORIZED 时提示 |
 | Pi SDK 每次 createAgentSession 开销 | modelRuntime 单例复用；session 复用 |
 | 网关模型变化 | 每次调用 discoverModels（轻量） |
 | 与现有 OpenAI/Anthropic 并存 | chatCompletion 按 provider 分支，互不影响 |
@@ -113,5 +113,5 @@ parseJsonLoose + zod 校验 → 结构化结果
 2. **thinking/text 提取**：reasoning 模型的响应含 thinking 块；SDK 的 `state.messages` 只保留 thinking（text 丢失，SDK bug）。修复：`pi-adapter` 订阅 `message_end` 事件，提取 assistant 消息的 `text` 块（跳过 thinking）。
 
 ### 使用
-- 设置页 → X-Herald 卡片填 key（`xg-` 前缀）+ 地址 `http://100.80.110.125:5005/api/v1`
+- 设置页 → X-Herald 卡片填 key（`xg-` 前缀）+ 地址 `https://x-herald.ts.xartifact.dev/api/v1`
 - 模型自动发现（9 个：Explorer/Coder/Plan/Designer 等），未指定用第一个

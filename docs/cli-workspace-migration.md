@@ -51,12 +51,12 @@ xcart context export PROD-005 --format markdown
 `~/.config/xcart/config.toml`（或 `$XDG_CONFIG_HOME/xcart/config.toml`）：
 
 ```toml
-server = "http://gateway:8787"
+server = "https://x-cartographer.ts.xartifact.dev"
 token = "<token>"
 
 [workspaces]
-"http://gateway:8787" = "WS-001"
-"http://100.80.110.125:8787" = "WS-000"
+"https://x-cartographer.ts.xartifact.dev" = "WS-000"
+"http://localhost:8787" = "WS-001"
 ```
 
 - 选择**按 server 分区键**保存。同一个 id 在另一个 gateway 上没有意义，所以**切 server 不会沿用旧选择**——换 server 后请重新 `workspace use`。
@@ -138,16 +138,10 @@ xcart workspace current --format json
 - 不确定空间时 `xcart workspace list`（免 scope），不要靠猜 product 归属。
 - 自动化脚本**建议**显式传 `--workspace` 或 `XCART_WORKSPACE_ID`：配置文件是用户级状态，换机器/换 server 时不可预期。
 
-## 10. 生产环境注意（本轮实现期）
+## 10. 生产环境状态
 
-本轮改造期间，生产网关（`http://100.80.110.125:8787`）**尚未部署** workspace 能力。
-全局 `xcart` 指向本仓库源码，因此它现在对生产网关会报 `workspace_scope_unsupported`——这是预期行为。
+生产网关（`https://x-cartographer.ts.xartifact.dev`）已部署 workspace 能力（`GET /api/workspaces` 可用）。
+选择空间后直接用 `xcart` 操作即可（见 §2）；旧的冻结版 `xcart-board` 二进制作废，不再需要。
 
-生产板读写请使用冻结的快照二进制（改造前版本，自动指向生产网关）：
-
-```bash
-~/.local/share/xcart-board/bin/xcart-board task next --project PROD-005
-```
-
-新 CLI **不会**加入「无 workspace 时兼容旧网关」的静默绕过：隔离必须 fail-closed。
-待生产网关部署包含 workspaces 的版本后，直接使用 `xcart` 并按 §2 选择空间即可。
+新 CLI 对不支持 workspace 的旧网关仍 fail-closed（`workspace_scope_unsupported`），
+**不会**加入「无 workspace 时兼容旧网关」的静默绕过。

@@ -220,7 +220,7 @@ xcart --help
 CLI 持久化配置使用 `~/.config/xcart/config.toml`（或 `$XDG_CONFIG_HOME/xcart/config.toml`）：
 
 ```toml
-server = "http://100.80.110.125:8787"
+server = "https://x-cartographer.ts.xartifact.dev"
 # token = "<gateway-token>"
 ```
 

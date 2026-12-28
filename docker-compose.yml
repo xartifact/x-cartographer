@@ -19,7 +19,7 @@ services:
       PORT: ${PORT:-8787}
       HOST: 0.0.0.0
       # 外部 PostgreSQL（复用 x99 共享 postgresql 实例：postgresql-db-1）
-      DATABASE_URL: postgresql://${DB_USER:-example}:${DB_PASSWORD:-example}@${DB_HOST:-100.80.110.125}:${DB_PORT:-5432}/${DB_NAME:-x_cartographer}
+      DATABASE_URL: postgresql://${DB_USER:-example}:${DB_PASSWORD:-example}@${DB_HOST:-db.ts.xartifact.dev}:${DB_PORT:-5432}/${DB_NAME:-x_cartographer}
     ports:
       - '${HOST_PORT:-8787}:8787'
     # liveness 语义：只探进程存活，**不探 schema**。
